@@ -1,0 +1,23 @@
+# Builds the flake's package and pushes it to the kalkaro Cachix cache, so NixOS users who
+# add the cache download spotifast instead of compiling it.
+name: Nix
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: kalkaro
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # Only push the final package closure; pushing the Rust toolchain would fill the cache.
+          skipPush: true
+      - run: cachix push kalkaro "$(nix build -L --print-out-paths)"

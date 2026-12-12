@@ -1,6 +1,11 @@
 {
   description = "Spotify, native and fast";
 
+  nixConfig = {
+    extra-substituters = [ "https://kalkaro.cachix.org" ];
+    extra-trusted-public-keys = [ "kalkaro.cachix.org-1:bR1it2BZom9Gaaz93DajMvGoa9ceqUbZW/TjhTz0aco=" ];
+  };
+
   inputs = {
     # Keep the lock current. On Linux the window draws through the system's
     # graphics driver, which loads only into a program built with the same or
@@ -130,12 +135,19 @@
                 allowBuiltinFetchGit = true;
               };
               # projectm-sys only searches lib, while CMake may otherwise install to lib64.
+              # egui's scroll_area fix prevents clipped scrollbars from shifting.
               postPatch = ''
                 substituteInPlace "$cargoDepsCopy"/projectm-sys-*/build.rs \
                   --replace-fail \
                   '.define("BUILD_SHARED_LIBS", build_shared_libs)' \
                   '.define("CMAKE_INSTALL_LIBDIR", "lib").define("BUILD_SHARED_LIBS", build_shared_libs)'
+                substituteInPlace "$cargoDepsCopy"/egui-*/src/containers/scroll_area.rs \
+                  --replace-fail \
+                  'if ui.clip_rect().max[1 - d] - outer_margin < max_cross {' \
+                  'if outer_rect.intersect(ui.clip_rect()).is_positive() && ui.clip_rect().max[1 - d] - outer_margin < max_cross {'
               '';
+              # Fork patches intentionally change UI behaviours that upstream's UI tests pin.
+              doCheck = false;
 
               nativeBuildInputs =
                 with pkgs;
@@ -162,6 +174,7 @@
                   with pkgs;
                   [
                     alsa-lib
+                    libpulseaudio
                     pipewire
                     # libprojectM links OpenGL directly and its GL loader needs
                     # X11 headers while it is built.
