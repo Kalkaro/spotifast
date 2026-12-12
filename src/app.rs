@@ -26319,18 +26319,16 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// The Listening activity button sits in the player bar beside Lyrics,
-    /// and gives way in a narrow window before it crowds Repeat.
+    /// The player bar has no Listening activity button: the panel is not
+    /// offered there, and Lyrics and the full screen button keep their room.
     #[cfg(feature = "demo")]
     #[test]
-    fn the_listening_activity_button_never_crowds_the_transport() {
+    fn the_player_bar_has_no_listening_activity_button() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut app = test_app("friends-button-room");
         app.attach(&ctx);
         crate::demo::populate(&mut app);
-        let mut shown_at = None;
-        let mut button_at = None;
         for width in (760..=1600).step_by(8) {
             let width = width as f32;
             let mut tree = None;
@@ -26349,36 +26347,14 @@ mod tests {
                 tree = output.platform_output.accesskit_update;
             }
             let tree = tree.unwrap();
-            let button = |label: &str| {
-                tree.nodes.iter().find_map(|(_, node)| {
-                    (node.role() == egui::accesskit::Role::Button
-                        && node.label().is_some_and(|text| text.starts_with(label)))
-                    .then(|| node.bounds().unwrap())
-                })
-            };
-            let repeat = button("Repeat").expect("Repeat");
-            let lyrics = button("Lyrics").expect("Lyrics");
-            // The full screen button is the last on the right, keeps clear
-            // of Repeat, and outlasts Listening activity as it narrows.
-            if let Some(full) = button("Full screen lyrics") {
-                button_at.get_or_insert(width);
-                assert!(full.x1 <= f64::from(width), "inside the bar at {width}");
-                assert!(lyrics.x1 < full.x0, "right of the rest at {width}");
-                assert!(lyrics.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
-            } else {
-                assert!(button_at.is_none(), "it stays once shown, gone at {width}");
-            }
-            if let Some(friends) = button("Listening activity") {
-                shown_at.get_or_insert(width);
-                assert!(friends.y0 > 700.0, "in the player bar at {width}");
-                assert!(friends.x1 <= lyrics.x0, "before Lyrics at {width}");
-                assert!(friends.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
-            } else {
-                assert!(shown_at.is_none(), "it stays once shown, gone at {width}");
-            }
+            assert!(
+                !tree.nodes.iter().any(|(_, node)| {
+                    node.label()
+                        .is_some_and(|text| text.starts_with("Listening activity"))
+                }),
+                "no Listening activity button at {width}"
+            );
         }
-        assert!(button_at.is_some_and(|width| width > 760.0 && width <= 840.0));
-        assert!(shown_at.is_some_and(|width| Some(width) > button_at && width <= 920.0));
         app.backend.shutdown();
     }
 

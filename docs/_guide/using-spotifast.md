@@ -734,10 +734,8 @@ volume for Spotifast alone.
 
 ## Listening activity
 
-The people button in the player bar, beside Queue and Lyrics, opens what the
-people you follow on Spotify are listening to. It takes the place of the
-Queue or Lyrics panel on the right, and they take its place in turn. While
-it is open it refreshes every 15 seconds.
+This build leaves out the player bar's people button, so the panel that shows
+what the people you follow on Spotify are listening to is not offered.
 
 A blue dot on the avatar and bars in place of the time mean the person is
 listening right now. Pointing at an avatar shows a play button: click it to
