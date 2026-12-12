@@ -850,6 +850,9 @@ pub struct App {
     menu_picks: Vec<crate::mac_menu::MenuCommand>,
     /// Playback snapshot for the current frame, built once per redraw.
     frame_now: Option<NowPlaying>,
+    /// Last track shown in the player bar, held paused instead of flashing
+    /// "Nothing playing" during transient playback gaps.
+    pub last_now_playing: Option<NowPlaying>,
     pub sign_in_url: Option<String>,
     /// The verified personal Web API application, when acceleration is ready.
     pub web_app: Option<String>,
@@ -1582,6 +1585,7 @@ impl App {
             #[cfg(test)]
             menu_picks: Vec::new(),
             frame_now: None,
+            last_now_playing: None,
             sign_in_url: None,
             web_app: None,
             shared_grant: false,
@@ -2513,6 +2517,13 @@ impl App {
             .requested_track_preview()
             .or_else(|| self.now_playing_live())
             .or_else(|| self.resume_preview());
+        if let Some(now) = &self.frame_now {
+            let mut held = now.clone();
+            held.playing = false;
+            held.loading = false;
+            held.resuming = true;
+            self.last_now_playing = Some(held);
+        }
     }
 
     /// Keep the player bar on the same requested song as the playlist marker
@@ -4039,6 +4050,7 @@ impl App {
         self.pending_album_queues.clear();
         self.pending_queue_batches.clear();
         self.last_album_queue = None;
+        self.last_now_playing = None;
         self.random_song_pending = false;
         self.random_song_pool.clear();
         self.random_song_prefetch_in_flight = false;

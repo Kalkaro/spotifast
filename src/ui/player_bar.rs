@@ -106,9 +106,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // egui's cross-axis centring is unreliable across nested layouts of
             // mixed heights, so each region is placed in an explicit band that
             // is sized to its content and centred on the bar's midline.
-            now_playing_block(app, ui, left, now.as_ref());
+            let shown = now.clone().or_else(|| app.last_now_playing.clone());
+            now_playing_block(app, ui, left, shown.as_ref());
 
-            transport(app, ui, now.as_ref(), center);
+            transport(app, ui, shown.as_ref(), center);
 
             let right_band =
                 Rect::from_min_size(pos2(rect.right() - side, cy - 15.0), vec2(side, 30.0));
