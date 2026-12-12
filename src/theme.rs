@@ -1121,29 +1121,36 @@ fn next_beat(due: f64, now: f64, interval: f64) -> f64 {
     }
 }
 
-/// An animated busy indicator: the look's spinner, which steps ten times a
-/// second (`motion::STEPPED_FPS`, fastframe-ui's default for every
-/// indicator without a value). It holds still in a background window and
-/// under reduced motion, and asks for no frames there. It is `size` points
-/// square, as callers lay out its room (fastframe-ui's own sides come in
-/// only four sizes, 12, 14, 16 and 24 points), in the control size nearest
-/// below it.
+/// An animated busy indicator: a smooth arc that rotates at the display's
+/// native refresh rate while the window is focused and reduced motion is off,
+/// and holds still in a background window or under reduced motion.
 pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> Response {
-    let step = if size < 13.0 {
-        fastframe_ui::Size::XSmall
-    } else if size < 15.0 {
-        fastframe_ui::Size::Small
-    } else if size < 20.0 {
-        fastframe_ui::Size::Medium
-    } else {
-        fastframe_ui::Size::Large
-    };
-    ui.add(
-        fastframe_ui::Progress::new()
-            .color(color)
-            .size(step)
-            .width(size),
-    )
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
+    if ui.is_rect_visible(rect) {
+        let animate =
+            ui.ctx().input(|input| input.focused) && !crate::motion::reduced(ui.ctx());
+        let start = if animate {
+            ui.ctx().request_repaint();
+            ui.input(|input| input.time) * std::f64::consts::TAU * 1.25
+        } else {
+            0.0
+        };
+        let stroke_w = (size * 0.12).clamp(1.75, 2.5);
+        let radius = (size * 0.5 - stroke_w).max(2.0);
+        let sweep = 260_f64.to_radians();
+        const SEGMENTS: u32 = 32;
+        let points = (0..=SEGMENTS)
+            .map(|index| {
+                let angle = start + sweep * f64::from(index) / f64::from(SEGMENTS);
+                let (sin, cos) = angle.sin_cos();
+                rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(stroke_w, color)));
+    }
+    response
 }
 
 /// Truncated single-line text in a given font and colour.
@@ -1696,13 +1703,11 @@ pub(crate) mod tests {
         frames
     }
 
-    /// Both spinners, the bare one and the one in a circle, step ten times
-    /// a second, fastframe-ui's default for an indicator without a value
-    /// now that Spotifast keeps no spinner style of its own, and draw no
-    /// more frames than that; in a background window they hold still and
-    /// ask for none once drawn.
+    /// Both spinners, the bare one and the one in a circle, animate at the
+    /// display's native refresh rate while focused, and hold still in a
+    /// background window without requesting frames.
     #[test]
-    fn the_spinners_step_at_ten_frames_a_second() {
+    fn the_spinners_animate_smoothly_when_focused_and_pause_in_background() {
         let spinners: [fn(&mut egui::Ui); 2] = [
             |ui| {
                 spinner(ui, 16.0, Color32::WHITE);
@@ -1712,33 +1717,26 @@ pub(crate) mod tests {
             },
         ];
         for add in spinners {
-            let frames = frames_in_two_seconds(true, add);
-            assert!((19..=23).contains(&frames), "{frames} frames in 2 s");
             let frames = frames_in_two_seconds(false, add);
             assert!(frames <= 3, "{frames} frames in 2 s in the background");
 
-            // Once settled, the indicator is what asks for the next frame,
-            // a tenth of a second on from the last step.
             let ctx = egui::Context::default();
             crate::look::apply(&ctx, &Palette::dark());
-            let mut frame = fastframe_ui::motion::RequestedFrame::default();
-            for time in [1.0, 1.02, 1.04, 1.06] {
+            let mut delay = std::time::Duration::MAX;
+            for time in [1.0, 1.016] {
                 let input = egui::RawInput {
                     time: Some(time),
                     focused: true,
                     ..Default::default()
                 };
                 let mut output = ctx.run_ui(input, add);
-                frame = fastframe_ui::motion::requested_frame(&ctx, &output);
+                delay = output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
                 output.textures_delta.clear();
             }
-            let next = frame.indicator.expect("the spinner asked for a frame");
-            assert!(
-                next.abs_diff(std::time::Duration::from_millis(40))
-                    < std::time::Duration::from_millis(1),
-                "{next:?}"
-            );
-            assert_eq!(frame.delay, frame.indicator);
+            assert_eq!(delay, std::time::Duration::ZERO);
         }
     }
 
