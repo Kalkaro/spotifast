@@ -639,28 +639,80 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
     let art = now.art_url.is_some() || now.art_small.is_some();
     cover_opens_immersive(app, ui, cover, art);
     let words = Rect::from_min_max(pos2(column.left(), cover.bottom() + 18.0), column.max);
+    let title_h = ui
+        .painter()
+        .layout_no_wrap(now.title.clone(), theme::semibold(22.0), Color32::WHITE)
+        .size()
+        .y;
+    let subtitle_h = ui
+        .painter()
+        .layout_no_wrap(
+            now.subtitle.clone(),
+            theme::regular(14.0),
+            Color32::from_gray(225),
+        )
+        .size()
+        .y;
+    let flip_painter = ui
+        .painter()
+        .with_clip_rect(words.expand2(vec2(8.0, 14.0)).intersect(ui.clip_rect()));
     let mut text = ui.new_child(
         UiBuilder::new()
             .max_rect(words)
             .layout(Layout::top_down(align)),
     );
     text.spacing_mut().item_spacing.y = 4.0;
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(&now.title)
-                .font(theme::semibold(22.0))
-                .color(Color32::WHITE),
-        )
-        .truncate(),
+    let title_rect = Rect::from_min_size(words.min, vec2(words.width(), title_h));
+    if super::flip_text::show_flip_line(
+        &flip_painter,
+        ui.ctx(),
+        egui::Id::unique("fullscreen-lyrics-title-flip"),
+        title_rect,
+        align,
+        &now.title,
+        theme::semibold(22.0),
+        Color32::WHITE,
+        0.0,
+        ui.opacity(),
+    ) {
+        text.allocate_rect(title_rect, Sense::hover());
+    } else {
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(&now.title)
+                    .font(theme::semibold(22.0))
+                    .color(Color32::WHITE),
+            )
+            .truncate(),
+        );
+    }
+    let subtitle_rect = Rect::from_min_size(
+        pos2(words.left(), title_rect.bottom() + 4.0),
+        vec2(words.width(), subtitle_h),
     );
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(&now.subtitle)
-                .font(theme::regular(14.0))
-                .color(Color32::from_gray(225)),
-        )
-        .truncate(),
-    );
+    if super::flip_text::show_flip_line(
+        &flip_painter,
+        ui.ctx(),
+        egui::Id::unique("fullscreen-lyrics-subtitle-flip"),
+        subtitle_rect,
+        align,
+        &now.subtitle,
+        theme::regular(14.0),
+        Color32::from_gray(225),
+        super::flip_text::SUBTITLE_STAGGER,
+        ui.opacity(),
+    ) {
+        text.allocate_rect(subtitle_rect, Sense::hover());
+    } else {
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(&now.subtitle)
+                    .font(theme::regular(14.0))
+                    .color(Color32::from_gray(225)),
+            )
+            .truncate(),
+        );
+    }
 }
 
 fn fullscreen_content_width(viewport_width: f32) -> f32 {
@@ -927,22 +979,78 @@ fn track_heading(app: &mut App, ui: &mut egui::Ui) {
             let art = now.art_url.is_some() || now.art_small.is_some();
             cover_opens_immersive(app, ui, rect, art);
             ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.title)
-                            .font(theme::semibold(22.0))
-                            .color(Color32::WHITE),
+                let avail_w = ui.available_width().max(40.0);
+                let title_h = ui
+                    .painter()
+                    .layout_no_wrap(now.title.clone(), theme::semibold(22.0), Color32::WHITE)
+                    .size()
+                    .y;
+                let title_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, title_h));
+                let title_painter = ui
+                    .painter()
+                    .with_clip_rect(title_rect.expand2(vec2(8.0, 14.0)).intersect(ui.clip_rect()));
+                if super::flip_text::show_flip_line(
+                    &title_painter,
+                    ui.ctx(),
+                    egui::Id::unique("lyrics-heading-title-flip"),
+                    title_rect,
+                    Align::Min,
+                    &now.title,
+                    theme::semibold(22.0),
+                    Color32::WHITE,
+                    0.0,
+                    ui.opacity(),
+                ) {
+                    ui.allocate_rect(title_rect, Sense::hover());
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&now.title)
+                                .font(theme::semibold(22.0))
+                                .color(Color32::WHITE),
+                        )
+                        .truncate(),
+                    );
+                }
+                let subtitle_h = ui
+                    .painter()
+                    .layout_no_wrap(
+                        now.subtitle.clone(),
+                        theme::regular(13.0),
+                        Color32::from_gray(235),
                     )
-                    .truncate(),
+                    .size()
+                    .y;
+                let subtitle_rect =
+                    Rect::from_min_size(ui.cursor().min, vec2(avail_w, subtitle_h));
+                let subtitle_painter = ui.painter().with_clip_rect(
+                    subtitle_rect
+                        .expand2(vec2(8.0, 12.0))
+                        .intersect(ui.clip_rect()),
                 );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.subtitle)
-                            .font(theme::regular(13.0))
-                            .color(Color32::from_gray(235)),
-                    )
-                    .truncate(),
-                );
+                if super::flip_text::show_flip_line(
+                    &subtitle_painter,
+                    ui.ctx(),
+                    egui::Id::unique("lyrics-heading-subtitle-flip"),
+                    subtitle_rect,
+                    Align::Min,
+                    &now.subtitle,
+                    theme::regular(13.0),
+                    Color32::from_gray(235),
+                    super::flip_text::SUBTITLE_STAGGER,
+                    ui.opacity(),
+                ) {
+                    ui.allocate_rect(subtitle_rect, Sense::hover());
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&now.subtitle)
+                                .font(theme::regular(13.0))
+                                .color(Color32::from_gray(235)),
+                        )
+                        .truncate(),
+                    );
+                }
             });
         });
     }

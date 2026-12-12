@@ -525,7 +525,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let heart_width = if now.is_episode { 0.0 } else { 42.0 };
     let text_left = cover_rect.right() + 12.0;
     let text_width = (region.right() - text_left - heart_width).max(40.0);
-    let displayed_text_width: f32 = {
+    let (title_h, subtitle_h, displayed_text_width) = {
         let title =
             ui.painter()
                 .layout_no_wrap(now.title.clone(), theme::medium(14.0), palette.text);
@@ -534,9 +534,16 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             theme::regular(12.0),
             palette.secondary,
         );
-        title.size().x.max(subtitle.size().x).min(text_width)
+        (
+            title.size().y,
+            subtitle.size().y,
+            title.size().x.max(subtitle.size().x).min(text_width),
+        )
     };
     let info_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
+    let flip_painter = ui
+        .painter()
+        .with_clip_rect(info_rect.expand2(vec2(6.0, 12.0)).intersect(ui.clip_rect()));
 
     let mut text_ui = ui.new_child(
         UiBuilder::new()
@@ -545,8 +552,27 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     );
     text_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
     text_ui.spacing_mut().item_spacing.y = 2.0;
-    let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
-        .interact(drag_sense);
+    let title_rect = Rect::from_min_size(info_rect.min, vec2(text_width, title_h));
+    let title_animating = super::flip_text::show_flip_line(
+        &flip_painter,
+        ui.ctx(),
+        egui::Id::unique("player-bar-title-flip"),
+        title_rect,
+        Align::Min,
+        &now.title,
+        theme::medium(14.0),
+        palette.text,
+        0.0,
+        ui.opacity(),
+    );
+    let title_response = if title_animating {
+        text_ui
+            .allocate_rect(title_rect, drag_sense)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
+            .interact(drag_sense)
+    };
     if title_response.clicked() {
         if let Some(id) = &now.album_id {
             app.actions.push(Action::Open(Page::Album(id.clone())));
@@ -555,37 +581,59 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         }
     }
     let mut responses = vec![cover_response, title_response];
-    text_ui.horizontal_top(|ui| {
-        if now.artists.is_empty() {
-            let response = theme::link(ui, &now.subtitle, theme::regular(12.0), palette.secondary)
-                .interact(drag_sense);
-            if response.clicked()
-                && let Some(id) = &now.show_id
-            {
-                app.actions.push(Action::Open(Page::Show(id.clone())));
-            }
-            responses.push(response);
-        } else {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for (index, artist) in now.artists.iter().enumerate() {
-                if index > 0 {
-                    theme::text(ui, ", ", theme::regular(12.0), palette.secondary);
-                }
-                let response = if artist.id.is_some() {
-                    theme::link(ui, &artist.name, theme::regular(12.0), palette.secondary)
-                } else {
-                    theme::text(ui, &artist.name, theme::regular(12.0), palette.secondary)
-                }
-                .interact(drag_sense);
+    let subtitle_rect = Rect::from_min_size(
+        pos2(info_rect.left(), title_rect.bottom() + 2.0),
+        vec2(text_width, subtitle_h),
+    );
+    let subtitle_animating = super::flip_text::show_flip_line(
+        &flip_painter,
+        ui.ctx(),
+        egui::Id::unique("player-bar-subtitle-flip"),
+        subtitle_rect,
+        Align::Min,
+        &now.subtitle,
+        theme::regular(12.0),
+        palette.secondary,
+        super::flip_text::SUBTITLE_STAGGER,
+        ui.opacity(),
+    );
+    if subtitle_animating {
+        let response = text_ui.allocate_rect(subtitle_rect, drag_sense);
+        responses.push(response);
+    } else {
+        text_ui.horizontal_top(|ui| {
+            if now.artists.is_empty() {
+                let response =
+                    theme::link(ui, &now.subtitle, theme::regular(12.0), palette.secondary)
+                        .interact(drag_sense);
                 if response.clicked()
-                    && let Some(id) = &artist.id
+                    && let Some(id) = &now.show_id
                 {
-                    app.actions.push(Action::Open(Page::Artist(id.clone())));
+                    app.actions.push(Action::Open(Page::Show(id.clone())));
                 }
                 responses.push(response);
+            } else {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (index, artist) in now.artists.iter().enumerate() {
+                    if index > 0 {
+                        theme::text(ui, ", ", theme::regular(12.0), palette.secondary);
+                    }
+                    let response = if artist.id.is_some() {
+                        theme::link(ui, &artist.name, theme::regular(12.0), palette.secondary)
+                    } else {
+                        theme::text(ui, &artist.name, theme::regular(12.0), palette.secondary)
+                    }
+                    .interact(drag_sense);
+                    if response.clicked()
+                        && let Some(id) = &artist.id
+                    {
+                        app.actions.push(Action::Open(Page::Artist(id.clone())));
+                    }
+                    responses.push(response);
+                }
             }
-        }
-    });
+        });
+    }
     if responses
         .iter()
         .any(|response| response.drag_started_by(egui::PointerButton::Primary))

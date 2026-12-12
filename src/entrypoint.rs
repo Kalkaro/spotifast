@@ -1578,7 +1578,11 @@ impl eframe::App for Shell {
         [0.0; 4]
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            spotifast::ui::cover_paint::destroy(gl);
+            spotifast::ui::flip_text::destroy(gl);
+        }
         let app = &mut *self.app;
         app.save_state();
         app.flush_files();

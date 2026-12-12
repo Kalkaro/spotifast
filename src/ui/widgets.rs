@@ -175,25 +175,32 @@ fn cover_copy_pixels(ui: &Ui, rect: Rect) -> u32 {
 /// loader's bytes may be on their way back from the disk for another size
 /// meanwhile; the copy is the texture egui already holds.
 fn paint_nearest_copy(ui: &Ui, cover: CoverAt<'_>, art: Option<&crate::images::ArtLoader>) -> bool {
-    let Some(art) = art else {
+    let Some(texture) = load_nearest_copy(ui, cover.url, cover.rect, art) else {
         return false;
     };
-    let Some(uri) = art.nearest_copy(cover.url, cover_copy_pixels(ui, cover.rect)) else {
-        return false;
-    };
+    paint_cover_texture(ui, texture, cover.rect, cover.corner, false);
+    true
+}
+
+fn load_nearest_copy(
+    ui: &Ui,
+    url: &str,
+    rect: Rect,
+    art: Option<&crate::images::ArtLoader>,
+) -> Option<egui::load::SizedTexture> {
+    let art = art?;
+    let uri = art.nearest_copy(url, cover_copy_pixels(ui, rect))?;
     let image = egui::Image::new(uri.as_str())
         .texture_options(crate::images::COVER_TEXTURE)
         .show_loading_spinner(false);
-    let Ok(egui::load::TexturePoll::Ready { texture }) =
-        image.load_for_size(ui.ctx(), cover.rect.size())
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
     else {
-        return false;
+        return None;
     };
-    art.touch(cover.url);
+    art.touch(url);
     let [width, height] = [texture.size.x, texture.size.y].map(|side| side.round() as usize);
-    art.note_texture(cover.url, &uri, width, height);
-    paint_cover_texture(ui, texture, cover.rect, cover.corner, false);
-    true
+    art.note_texture(url, &uri, width, height);
+    Some(texture)
 }
 
 /// How long after it was last the playing song's the last song's cover may
@@ -209,6 +216,15 @@ struct ShownCover {
     seen: f64,
 }
 
+/// An in-flight painterly shader dissolve between two playing covers.
+#[derive(Clone)]
+struct CoverPaintTransition {
+    from_url: std::sync::Arc<str>,
+    to_url: std::sync::Arc<str>,
+    started: f64,
+    seed: f32,
+}
+
 /// The cover that stands in for `url`'s while it loads: the last one shown,
 /// if it was another song's and it was the one asked for a moment ago.
 fn stand_in(
@@ -221,10 +237,35 @@ fn stand_in(
         .then(|| std::sync::Arc::clone(&shown.url))
 }
 
+/// Resolves a cover URL to an already-loaded GPU texture and crop UV rect.
+/// When `request_if_missing` is false, only uses textures already on the GPU
+/// or bytes already cached in memory so a previous cover never stalls on the
+/// network.
+fn resolve_playing_texture(
+    ui: &Ui,
+    url: &str,
+    rect: Rect,
+    art: &crate::images::ArtLoader,
+    request_if_missing: bool,
+) -> Option<(egui::load::SizedTexture, Rect)> {
+    let texture = if request_if_missing {
+        load_cover_url(ui, url, rect, Some(art))
+            .or_else(|| load_nearest_copy(ui, url, rect, Some(art)))?
+    } else {
+        load_nearest_copy(ui, url, rect, Some(art)).or_else(|| {
+            art.is_ready(url)
+                .then(|| load_cover_url(ui, url, rect, Some(art)))
+                .flatten()
+        })?
+    };
+    Some((texture, cover_uv(texture, rect, false)))
+}
+
 /// Paints the playing song's cover. A new song's cover still being made
 /// keeps the last song's in its place for a moment, so a change of song
-/// does not pass through the placeholder. `key` tells apart the places that
-/// show it.
+/// does not pass through the placeholder; once the new cover is ready, it
+/// smoothly animates over the old one with a painterly shader at the display's
+/// refresh rate. `key` tells apart the places that show it.
 pub fn playing_cover(
     ui: &Ui,
     palette: &Palette,
@@ -235,8 +276,123 @@ pub fn playing_cover(
     radius: f32,
 ) {
     let id = egui::Id::unique(("playing-cover", key));
+    let pass_id = egui::Id::unique(("playing-cover-pass", key));
+    let trans_id = egui::Id::unique(("playing-cover-paint", key));
     let now = ui.input(|input| input.time);
+    let pass = ui.ctx().cumulative_pass_nr();
     let shown = ui.ctx().data(|data| data.get_temp::<ShownCover>(id));
+    let shown_pass = ui
+        .ctx()
+        .data(|data| data.get_temp::<u64>(pass_id))
+        .unwrap_or(0);
+    let animate = ui.ctx().input(|input| input.focused)
+        && !crate::motion::reduced(ui.ctx())
+        && super::cover_paint::is_available();
+
+    if !animate || url.is_none() {
+        ui.ctx().data_mut(|data| {
+            data.remove::<CoverPaintTransition>(trans_id);
+        });
+    }
+
+    if let Some(target_url) = url
+        && ui.is_rect_visible(rect)
+        && animate
+    {
+        let to_ready = resolve_playing_texture(ui, target_url, rect, art, true);
+        let mut transition = ui
+            .ctx()
+            .data(|data| data.get_temp::<CoverPaintTransition>(trans_id));
+
+        if to_ready.is_some() {
+            match transition.as_ref() {
+                Some(active) if *active.to_url != *target_url => {
+                    let elapsed = (now - active.started).max(0.0);
+                    let progress = (elapsed / super::cover_paint::TRANSITION_SECONDS) as f32;
+                    let from_url = if progress >= 0.35
+                        && resolve_playing_texture(ui, &active.to_url, rect, art, false).is_some()
+                    {
+                        std::sync::Arc::clone(&active.to_url)
+                    } else {
+                        std::sync::Arc::clone(&active.from_url)
+                    };
+                    if *from_url != *target_url {
+                        let seed = super::cover_paint::transition_seed(&from_url, target_url);
+                        transition = Some(CoverPaintTransition {
+                            from_url,
+                            to_url: std::sync::Arc::from(target_url),
+                            started: now,
+                            seed,
+                        });
+                    } else {
+                        transition = None;
+                    }
+                }
+                None => {
+                    if let Some(ref prev) = shown
+                        && *prev.url != *target_url
+                    {
+                        let continuous = (now - prev.seen < PLAYING_COVER_HOLD)
+                            || (pass.saturating_sub(shown_pass) <= 6);
+                        if continuous {
+                            let seed = super::cover_paint::transition_seed(&prev.url, target_url);
+                            transition = Some(CoverPaintTransition {
+                                from_url: std::sync::Arc::clone(&prev.url),
+                                to_url: std::sync::Arc::from(target_url),
+                                started: now,
+                                seed,
+                            });
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(active) = transition {
+            let elapsed = (now - active.started).max(0.0);
+            let progress = (elapsed / super::cover_paint::TRANSITION_SECONDS) as f32;
+            if progress < 1.0 {
+                let from_tex = resolve_playing_texture(ui, &active.from_url, rect, art, false);
+                let to_tex = if *active.to_url == *target_url {
+                    to_ready
+                } else {
+                    resolve_playing_texture(ui, &active.to_url, rect, art, false)
+                };
+                if let (Some((from_tex, from_uv)), Some((to_tex, to_uv))) = (from_tex, to_tex) {
+                    super::cover_paint::paint_transition(
+                        ui,
+                        rect,
+                        radius,
+                        from_tex.id,
+                        from_uv,
+                        to_tex.id,
+                        to_uv,
+                        progress,
+                        active.seed,
+                    );
+                    ui.ctx().request_repaint();
+                    let next_shown = std::sync::Arc::clone(&active.to_url);
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(trans_id, active);
+                        data.insert_temp(
+                            id,
+                            ShownCover {
+                                url: next_shown,
+                                seen: now,
+                            },
+                        );
+                        data.insert_temp(pass_id, pass);
+                    });
+                    return;
+                }
+            }
+            ui.ctx().data_mut(|data| {
+                data.remove::<CoverPaintTransition>(trans_id);
+            });
+        }
+    }
+
     let previous = stand_in(shown.as_ref(), url, now);
     paint_cover_with_thumbnail(
         ui,
@@ -259,8 +415,10 @@ pub fn playing_cover(
             Some(shown) if *shown.url == *url => shown.url,
             _ => std::sync::Arc::from(url),
         };
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(id, ShownCover { url, seen: now }));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(id, ShownCover { url, seen: now });
+            data.insert_temp(pass_id, pass);
+        });
     }
 }
 
@@ -273,7 +431,19 @@ fn paint_cover_url(
     art: Option<&crate::images::ArtLoader>,
     shift_thumbnail: bool,
 ) -> bool {
-    let CoverAt { url, rect, corner } = cover;
+    let Some(texture) = load_cover_url(ui, cover.url, cover.rect, art) else {
+        return false;
+    };
+    paint_cover_texture(ui, texture, cover.rect, cover.corner, shift_thumbnail);
+    true
+}
+
+fn load_cover_url(
+    ui: &Ui,
+    url: &str,
+    rect: Rect,
+    art: Option<&crate::images::ArtLoader>,
+) -> Option<egui::load::SizedTexture> {
     if let Some(art) = art {
         art.touch(url);
     }
@@ -285,7 +455,7 @@ fn paint_cover_url(
         .show_loading_spinner(false);
     let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
     else {
-        return false;
+        return None;
     };
     match art {
         Some(art) => {
@@ -305,17 +475,10 @@ fn paint_cover_url(
         // as soon as egui holds the texture.
         None => crate::images::forget_decoded(ui.ctx(), uri),
     }
-    paint_cover_texture(ui, texture, rect, corner, shift_thumbnail);
-    true
+    Some(texture)
 }
 
-fn paint_cover_texture(
-    ui: &Ui,
-    texture: egui::load::SizedTexture,
-    rect: Rect,
-    corner: CornerRadius,
-    shift_thumbnail: bool,
-) {
+fn cover_uv(texture: egui::load::SizedTexture, rect: Rect, shift_thumbnail: bool) -> Rect {
     let image_aspect = texture.size.x / texture.size.y;
     let rect_aspect = rect.width() / rect.height();
     let mut uv = if image_aspect > rect_aspect {
@@ -333,6 +496,17 @@ fn paint_cover_texture(
         // that same position and holds still when the full cover replaces it.
         uv.max -= uv.size() / 64.0;
     }
+    uv
+}
+
+fn paint_cover_texture(
+    ui: &Ui,
+    texture: egui::load::SizedTexture,
+    rect: Rect,
+    corner: CornerRadius,
+    shift_thumbnail: bool,
+) {
+    let uv = cover_uv(texture, rect, shift_thumbnail);
     egui::Image::new(texture)
         .uv(uv)
         .corner_radius(corner)
