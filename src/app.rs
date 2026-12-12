@@ -218,6 +218,7 @@ struct AssumedContext {
 /// ignored and a second one settles on what Spotify actually reports.
 struct TrackIntent {
     uri: String,
+    previous_uri: Option<String>,
     position_ms: u32,
     at: Instant,
     confirmation: TrackConfirmation,
@@ -853,6 +854,9 @@ pub struct App {
     /// Last track shown in the player bar, held paused instead of flashing
     /// "Nothing playing" during transient playback gaps.
     pub last_now_playing: Option<NowPlaying>,
+    /// Last confirmed playback volume, held across track swaps so the slider
+    /// never flashes to stale local volume or a fallback default.
+    pub last_volume_percent: Option<u8>,
     pub sign_in_url: Option<String>,
     /// The verified personal Web API application, when acceleration is ready.
     pub web_app: Option<String>,
@@ -1586,6 +1590,7 @@ impl App {
             menu_picks: Vec::new(),
             frame_now: None,
             last_now_playing: None,
+            last_volume_percent: None,
             sign_in_url: None,
             web_app: None,
             shared_grant: false,
@@ -2377,6 +2382,10 @@ impl App {
     /// Shows a user-requested track until the responsible playback surface
     /// has had a chance to report what really started.
     fn expect_track(&mut self, uri: String, position_ms: u32) {
+        let previous_uri = self
+            .now_playing_live()
+            .map(|now| now.uri)
+            .filter(|prev| prev != &uri);
         let confirmation = match self.target() {
             Target::Local => TrackConfirmation::Local,
             Target::Remote(_) => TrackConfirmation::Remote {
@@ -2386,6 +2395,7 @@ impl App {
         };
         self.intent_track = Some(TrackIntent {
             uri,
+            previous_uri,
             position_ms,
             at: Instant::now(),
             confirmation,
@@ -2432,7 +2442,18 @@ impl App {
             } = &mut intent.confirmation
             && poll > *after_poll
         {
-            if reported == Some(intent.uri.as_str()) || *mismatches > 0 {
+            let still_previous = reported.is_none()
+                || (intent.previous_uri.is_some()
+                    && reported == intent.previous_uri.as_deref());
+            if reported == Some(intent.uri.as_str()) {
+                settled = true;
+            } else if still_previous && intent.at.elapsed() < PLAYBACK_HOLD {
+                // Soloist / Spotify Connect can fire multiple polls while closing
+                // the previous track; keep holding the new track at 0:00 until
+                // Spotify reports the switch rather than flashing the old time.
+                *after_poll = poll;
+                recheck = true;
+            } else if *mismatches > 0 {
                 settled = true;
             } else {
                 *after_poll = poll;
@@ -2513,11 +2534,17 @@ impl App {
     }
 
     fn refresh_frame_now(&mut self) {
+        if let Some(live) = self.now_playing_live() {
+            self.last_volume_percent = Some(live.volume_percent);
+        }
         self.frame_now = self
             .requested_track_preview()
             .or_else(|| self.now_playing_live())
             .or_else(|| self.resume_preview());
         if let Some(now) = &self.frame_now {
+            if self.last_volume_percent.is_none() {
+                self.last_volume_percent = Some(now.volume_percent);
+            }
             let mut held = now.clone();
             held.playing = false;
             held.loading = false;
@@ -2549,6 +2576,13 @@ impl App {
             now.volume_percent = actual.volume_percent;
             now.can_control = actual.can_control;
             now.can_set_volume = actual.can_set_volume;
+        } else if let Some(volume) = self
+            .targets_own_soloist()
+            .then(|| self.soloist_route_volume())
+            .flatten()
+            .or(self.last_volume_percent)
+        {
+            now.volume_percent = volume;
         }
         Some(now)
     }
@@ -2668,6 +2702,7 @@ impl App {
                     .as_ref()
                     .and_then(|settled| settled.shown_for(device))
                     .or_else(|| device.and_then(|device| device.volume_percent))
+                    .or(self.last_volume_percent)
                     .unwrap_or(50),
             }
         };
@@ -4051,6 +4086,7 @@ impl App {
         self.pending_queue_batches.clear();
         self.last_album_queue = None;
         self.last_now_playing = None;
+        self.last_volume_percent = None;
         self.random_song_pending = false;
         self.random_song_pool.clear();
         self.random_song_prefetch_in_flight = false;

@@ -1037,6 +1037,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     ui.spacing_mut().item_spacing.x = 6.0;
     let volume = now
         .map(|now| now.volume_percent)
+        .or(app.last_volume_percent)
         .unwrap_or_else(|| crate::app::volume_to_percent(app.local.volume));
     let shown = match app.volume_preview {
         Some(fraction) => (fraction * 100.0).round() as u8,
