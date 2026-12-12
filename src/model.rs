@@ -1184,6 +1184,14 @@ pub enum Action {
         uri: String,
         serial: u64,
     },
+    /// Pick and play a random song from Spotify's catalogue.
+    PlayRandomSong,
+    /// The track a random-song roll found, played only if nothing has taken
+    /// precedence since.
+    PlayRandomSongMatch {
+        uri: String,
+        serial: u64,
+    },
     /// Play one episode, from `resume_ms` when the row, card or button
     /// that asked showed it as started.
     PlayEpisode {

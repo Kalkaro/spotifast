@@ -1068,32 +1068,15 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         ));
     }
     ui.add_space(4.0);
-    let remote = now.is_some_and(|now| !now.local) && !app.targets_own_soloist();
-    // Playing elsewhere, the button shows that device's own icon.
-    let icon = now
-        .filter(|_| remote)
-        .and_then(|now| now.device_kind.as_deref())
-        .map_or(Icon::Speaker, super::devices::device_icon);
-    let devices = theme::icon_button(
+    if random_dice_button(
         ui,
-        icon,
-        18.0,
-        if remote {
-            palette.accent
-        } else {
-            palette.secondary
-        },
-        palette.text,
-        &gettext(app.locale, "Connect to a device"),
-    );
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            egui::Id::unique(super::devices::BUTTON_RECT_ID),
-            devices.rect,
-        )
-    });
-    if devices.clicked() {
-        app.actions.push(Action::ToggleDevicesPopup);
+        &palette,
+        app.random_song_pending,
+        &gettext(app.locale, "Play a random song"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::PlayRandomSong);
     }
     let queue_open = app.show_queue_panel || matches!(app.page(), Page::Queue);
     let queue_button = theme::icon_button(
@@ -1232,6 +1215,313 @@ fn stream_detail(
         gettext(locale, "Normalization")
     ));
     lines.join("\n")
+}
+
+#[derive(Clone, Copy)]
+struct DiceAnimState {
+    started_at: Option<f64>,
+    face: u8,
+    target_face: u8,
+}
+
+impl Default for DiceAnimState {
+    fn default() -> Self {
+        Self {
+            started_at: None,
+            face: 2,
+            target_face: 2,
+        }
+    }
+}
+
+fn random_dice_button(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    pending: bool,
+    tooltip: &str,
+) -> egui::Response {
+    const ICON_SIZE: f32 = 18.0;
+    const ROLL_DURATION: f64 = 0.46;
+    const SHUFFLE_FACES: [u8; 7] = [2, 5, 1, 6, 3, 4, 2];
+
+    let button_size = ICON_SIZE + theme::ICON_BUTTON_PAD;
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(button_size), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
+
+    let state_id = egui::Id::unique("random-dice-roll-state");
+    let now = ui.input(|input| input.time);
+    let mut anim = ui
+        .ctx()
+        .data(|data| data.get_temp::<DiceAnimState>(state_id))
+        .unwrap_or_default();
+
+    if response.clicked() {
+        let current = anim.target_face;
+        let pick = ((now * 997.0) as u8 % 5) + 1;
+        let next = if pick >= current { pick + 1 } else { pick };
+        anim.face = current;
+        anim.target_face = next;
+        anim.started_at = Some(now);
+        ui.ctx().data_mut(|data| data.insert_temp(state_id, anim));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let animate =
+            ui.ctx().input(|input| input.focused) && !crate::motion::reduced(ui.ctx());
+        let elapsed = anim.started_at.map(|at| (now - at).max(0.0));
+        let rolling = elapsed.is_some_and(|dt| dt < ROLL_DURATION);
+
+        let (fx, fy, f_rot, bx, by, b_rot, f_face, b_set) = if animate && rolling {
+            ui.ctx().request_repaint();
+            let t = (elapsed.unwrap_or(0.0) / ROLL_DURATION) as f32;
+            let decay = 1.0 - t;
+            let osc = (t * std::f32::consts::PI * 6.0).sin();
+            let hop = (t * std::f32::consts::PI).sin();
+            let step = (t * 5.0) as usize;
+            let f_face = if t > 0.78 {
+                anim.target_face
+            } else {
+                SHUFFLE_FACES[(step + anim.face as usize) % SHUFFLE_FACES.len()]
+            };
+            let b_set = if t > 0.80 { 0 } else { step % 4 };
+            (
+                osc * 1.1 * decay,
+                -1.6 * hop,
+                osc * 0.32 * decay,
+                -osc * 1.2 * decay,
+                -1.2 * hop,
+                -osc * 0.35 * decay,
+                f_face,
+                b_set,
+            )
+        } else if animate && pending {
+            ui.ctx().request_repaint();
+            let dt = elapsed.unwrap_or(now) as f32;
+            let osc = (dt * std::f32::consts::PI * 6.0).sin();
+            let step = (dt * 8.0) as usize;
+            (
+                osc * 0.65,
+                -0.6 * osc.abs(),
+                osc * 0.22,
+                -osc * 0.7,
+                -0.5 * osc.abs(),
+                -osc * 0.24,
+                SHUFFLE_FACES[step % SHUFFLE_FACES.len()],
+                step % 4,
+            )
+        } else {
+            if anim.face != anim.target_face {
+                anim.face = anim.target_face;
+                ui.ctx().data_mut(|data| data.insert_temp(state_id, anim));
+            }
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, anim.face, 0)
+        };
+
+        let color = if response.hovered() || response.has_focus() {
+            palette.text
+        } else {
+            palette.secondary
+        };
+
+        paint_animated_dices(
+            ui.painter(),
+            rect.center(),
+            ICON_SIZE,
+            color,
+            (fx, fy, f_rot),
+            (bx, by, b_rot),
+            f_face,
+            b_set,
+        );
+    }
+
+    theme::focus_ring(ui, &response);
+    response.on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_animated_dices(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    icon_size: f32,
+    color: Color32,
+    front: (f32, f32, f32),
+    back: (f32, f32, f32),
+    front_face: u8,
+    back_set: usize,
+) {
+    let scale = icon_size / 24.0;
+    let origin = pos2(center.x - 12.0 * scale, center.y - 12.0 * scale);
+    let to_screen = |p: Vec2| pos2(origin.x + p.x * scale, origin.y + p.y * scale);
+    let stroke = egui::Stroke::new(2.0 * scale, color);
+    let pip_r = 1.05 * scale;
+
+    let (fx, fy, f_rot) = front;
+    let (bx, by, b_rot) = back;
+    let f_center = vec2(8.0 + fx, 16.0 + fy);
+    let b_center = vec2(15.0 + bx, 8.9 + by);
+
+    let rot = |v: Vec2, a: f32| {
+        let (s, c) = a.sin_cos();
+        vec2(v.x * c - v.y * s, v.x * s + v.y * c)
+    };
+
+    // Signed distance-style inside check for the front die (slightly expanded so
+    // the back die's stroke cleanly meets the front die without opaque fill).
+    let inside_front = |world: Vec2| -> bool {
+        let local = rot(world - f_center, -f_rot);
+        let half = 6.7;
+        let r = 2.3;
+        let qx = local.x.abs() - (half - r);
+        let qy = local.y.abs() - (half - r);
+        let outside = vec2(qx.max(0.0), qy.max(0.0)).length() + qx.max(qy).min(0.0) - r;
+        outside < 0.0
+    };
+
+    // Back die perimeter, clipped transparently where occluded by the front die.
+    let back_pts: Vec<Vec2> = rounded_square_points(5.6, 2.0, 8)
+        .into_iter()
+        .map(|p| b_center + rot(p, std::f32::consts::FRAC_PI_4 + b_rot))
+        .collect();
+    let n = back_pts.len();
+    let mut segments: Vec<Vec<egui::Pos2>> = Vec::new();
+    let mut current: Vec<egui::Pos2> = Vec::new();
+    let bisect = |a: Vec2, b: Vec2, a_in: bool| {
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..8 {
+            let mid = (lo + hi) * 0.5;
+            let p = a + (b - a) * mid;
+            if inside_front(p) == a_in {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        a + (b - a) * ((lo + hi) * 0.5)
+    };
+    for i in 0..n {
+        let a = back_pts[i];
+        let b = back_pts[(i + 1) % n];
+        let a_in = inside_front(a);
+        let b_in = inside_front(b);
+        match (a_in, b_in) {
+            (false, false) => {
+                if current.is_empty() {
+                    current.push(to_screen(a));
+                }
+                current.push(to_screen(b));
+            }
+            (false, true) => {
+                if current.is_empty() {
+                    current.push(to_screen(a));
+                }
+                current.push(to_screen(bisect(a, b, false)));
+                segments.push(std::mem::take(&mut current));
+            }
+            (true, false) => {
+                current.push(to_screen(bisect(a, b, true)));
+                current.push(to_screen(b));
+            }
+            (true, true) => {}
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    // Merge wrap-around segment if the loop started and ended outside.
+    if segments.len() >= 2
+        && let (Some(first_pt), Some(last_pt)) = (
+            segments.first().and_then(|s| s.first()).copied(),
+            segments.last().and_then(|s| s.last()).copied(),
+        )
+        && (first_pt - last_pt).length() < 0.5
+        && let Some(mut tail) = segments.pop()
+    {
+        tail.pop();
+        tail.extend(segments.remove(0));
+        segments.insert(0, tail);
+    }
+    for seg in segments {
+        if seg.len() >= 2 {
+            painter.add(egui::Shape::line(seg, stroke));
+        }
+    }
+
+    // Back die pips.
+    let back_pips: &[(f32, f32)] = match back_set {
+        1 => &[(0.0, -2.0)],
+        2 => &[(-2.0, -2.0), (0.0, -2.0), (2.0, -2.0)],
+        3 => &[(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0)],
+        _ => &[(-1.9, -1.9), (2.1, -1.9)],
+    };
+    for &(px, py) in back_pips {
+        let world = b_center + rot(vec2(px, py), std::f32::consts::FRAC_PI_4 + b_rot);
+        if !inside_front(world) {
+            painter.circle_filled(to_screen(world), pip_r, color);
+        }
+    }
+
+    // Front die outline.
+    let front_pts: Vec<egui::Pos2> = rounded_square_points(6.0, 2.0, 8)
+        .into_iter()
+        .map(|p| to_screen(f_center + rot(p, f_rot)))
+        .collect();
+    painter.add(egui::Shape::closed_line(front_pts, stroke));
+
+    // Front die pips (1..=6).
+    let front_pips: &[(f32, f32)] = match front_face {
+        1 => &[(0.0, 0.0)],
+        3 => &[(-2.4, 2.4), (0.0, 0.0), (2.4, -2.4)],
+        4 => &[(-2.2, -2.2), (2.2, -2.2), (-2.2, 2.2), (2.2, 2.2)],
+        5 => &[
+            (-2.4, -2.4),
+            (2.4, -2.4),
+            (0.0, 0.0),
+            (-2.4, 2.4),
+            (2.4, 2.4),
+        ],
+        6 => &[
+            (-2.3, -2.5),
+            (2.3, -2.5),
+            (-2.3, 0.0),
+            (2.3, 0.0),
+            (-2.3, 2.5),
+            (2.3, 2.5),
+        ],
+        _ => &[(-2.2, 2.2), (2.2, -2.2)],
+    };
+    for &(px, py) in front_pips {
+        let world = f_center + rot(vec2(px, py), f_rot);
+        painter.circle_filled(to_screen(world), pip_r, color);
+    }
+}
+
+/// Evenly sampled perimeter points of a centred rounded square `[-half, half]^2`.
+fn rounded_square_points(half: f32, r: f32, corner_steps: usize) -> Vec<Vec2> {
+    let inner = half - r;
+    let corners = [
+        (vec2(inner, -inner), -std::f32::consts::FRAC_PI_2, 0.0),
+        (vec2(inner, inner), 0.0, std::f32::consts::FRAC_PI_2),
+        (
+            vec2(-inner, inner),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            vec2(-inner, -inner),
+            std::f32::consts::PI,
+            std::f32::consts::PI * 1.5,
+        ),
+    ];
+    let mut pts = Vec::with_capacity(corners.len() * (corner_steps + 1));
+    for (c, a0, a1) in corners {
+        for i in 0..=corner_steps {
+            let a = a0 + (a1 - a0) * (i as f32 / corner_steps as f32);
+            let (s, cs) = a.sin_cos();
+            pts.push(vec2(c.x + r * cs, c.y + r * s));
+        }
+    }
+    pts
 }
 
 #[cfg(test)]

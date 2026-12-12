@@ -354,6 +354,14 @@ pub enum ApiRequest {
         query: String,
         serial: u64,
     },
+    /// Pick a random track from Spotify's catalogue using randomized search
+    /// queries and offsets.
+    PlayRandomSong {
+        serial: u64,
+    },
+    /// Quietly pre-roll one random track in the background so clicking the
+    /// random button starts playback immediately.
+    PrefetchRandomSong,
     Artist {
         id: String,
     },
@@ -622,6 +630,16 @@ pub enum ApiResponse {
         query: String,
         serial: u64,
         result: ApiResult<Option<String>>,
+    },
+    /// The track chosen for an [`ApiRequest::PlayRandomSong`], or `None` when
+    /// none of the search attempts returned a playable track.
+    PlayRandomSong {
+        serial: u64,
+        result: ApiResult<Option<Track>>,
+    },
+    /// A background-prefetched random track for the instant-play pool.
+    PrefetchRandomSong {
+        result: ApiResult<Option<Track>>,
     },
     Artist {
         id: String,
@@ -5344,7 +5362,10 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         {
             Operation::PlaylistSearch
         }
-        ApiRequest::PlaySearch { .. } | ApiRequest::SearchMore { .. } => Operation::CatalogSearch,
+        ApiRequest::PlaySearch { .. }
+        | ApiRequest::SearchMore { .. }
+        | ApiRequest::PlayRandomSong { .. }
+        | ApiRequest::PrefetchRandomSong => Operation::CatalogSearch,
         ApiRequest::Playlist { id, .. } => Operation::PlaylistMetadata(api.playlist_access(id)),
         ApiRequest::PlaylistItems { id, .. }
         | ApiRequest::PlaylistSample { id, .. }
@@ -6110,6 +6131,26 @@ async fn handle(
             query,
             serial,
         },
+        ApiRequest::PlayRandomSong { serial } => {
+            let result = match &selected {
+                Ok(client) => pick_random_track(client).await,
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(ApiError::SignInExpired { api_source }) = &result {
+                expired.set(Some(*api_source));
+            }
+            ApiResponse::PlayRandomSong { serial, result }
+        }
+        ApiRequest::PrefetchRandomSong => {
+            let result = match &selected {
+                Ok(client) => pick_random_track(client).await,
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(ApiError::SignInExpired { api_source }) = &result {
+                expired.set(Some(*api_source));
+            }
+            ApiResponse::PrefetchRandomSong { result }
+        }
         ApiRequest::SearchMore {
             query,
             kind,
@@ -6320,6 +6361,125 @@ async fn handle(
     }
     observe_playlists(api, &response);
     (response, expired.get().into_iter().collect())
+}
+
+/// Builds a randomized `(query, offset)` pair for a single-request Spotify
+/// track search spanning release years, letter prefixes, and scripts so results
+/// are not trapped in top-40 hits while keeping latency to one round-trip.
+fn random_song_query<R: rand::Rng>(attempt: usize, current_year: i16, rng: &mut R) -> (String, u32) {
+    const CONSONANTS: &[u8] = b"bcdfghjklmnprstvwxyz";
+    const VOWELS: &[u8] = b"aeiou";
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    // Representative single characters from non-Latin scripts so global
+    // catalogue tracks can surface too.
+    const NON_LATIN: &[char] = &[
+        // Hiragana & Katakana
+        'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す', 'せ', 'そ',
+        'た', 'ち', 'つ', 'て', 'と', 'な', 'に', 'ぬ', 'ね', 'の', 'は', 'ひ', 'ふ', 'へ', 'ほ',
+        'ま', 'み', 'む', 'め', 'も', 'や', 'ゆ', 'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ',
+        'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ',
+        'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ノ', 'ハ', 'ヒ', 'マ', 'ミ', 'ラ', 'リ', 'ル',
+        // Common Hangul syllables
+        '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
+        '고', '노', '도', '로', '모', '보', '소', '오', '조', '기', '니', '미', '비', '시', '이',
+        // Cyrillic
+        'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'к', 'л', 'м', 'н', 'о', 'п', 'р', 'с',
+        'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'э', 'ю', 'я',
+        // Greek
+        'α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ', 'ν', 'ο', 'π', 'ρ', 'σ',
+        'τ', 'υ', 'φ', 'χ', 'ψ', 'ω',
+        // Arabic
+        'ا', 'ب', 'ت', 'ج', 'ح', 'خ', 'د', 'ر', 'س', 'ش', 'ص', 'ع', 'ف', 'ق', 'ك', 'ل', 'م',
+        'ن', 'ه', 'و', 'ي',
+    ];
+
+    let max_year = current_year.max(2025);
+    let pick_byte = |set: &[u8], rng: &mut R| set[rng.random_range(0..set.len())] as char;
+
+    match attempt {
+        0 => {
+            let year = rng.random_range(1960..=max_year);
+            let roll = rng.random_range(0..100);
+            if roll < 45 {
+                // 2-letter CV prefix + year + deep offset in a single call.
+                let a = pick_byte(CONSONANTS, rng);
+                let b = pick_byte(VOWELS, rng);
+                let offset = rng.random_range(0..80);
+                (format!("{a}{b}* year:{year}"), offset)
+            } else if roll < 75 {
+                // 3-letter pronounceable prefix + year: small arbitrary slice.
+                let a = pick_byte(CONSONANTS, rng);
+                let b = pick_byte(VOWELS, rng);
+                let c = pick_byte(LETTERS, rng);
+                let offset = rng.random_range(0..25);
+                (format!("{a}{b}{c}* year:{year}"), offset)
+            } else if roll < 88 {
+                // Arbitrary 2-letter prefix + year.
+                let a = pick_byte(LETTERS, rng);
+                let b = pick_byte(LETTERS, rng);
+                let offset = rng.random_range(0..40);
+                (format!("{a}{b}* year:{year}"), offset)
+            } else {
+                // Non-Latin character + year.
+                let ch = NON_LATIN[rng.random_range(0..NON_LATIN.len())];
+                let offset = rng.random_range(0..20);
+                (format!("{ch} year:{year}"), offset)
+            }
+        }
+        1 => {
+            // Fast broad fallback at offset 0.
+            let year = rng.random_range(1985..=max_year);
+            let a = pick_byte(CONSONANTS, rng);
+            let b = pick_byte(VOWELS, rng);
+            (format!("{a}{b}* year:{year}"), 0)
+        }
+        _ => {
+            // Final guaranteed fallback: single letter without year filter.
+            let a = pick_byte(LETTERS, rng);
+            (format!("{a}*"), 0)
+        }
+    }
+}
+
+fn playable_tracks(results: SearchResults) -> (Vec<Track>, u32) {
+    let Some(page) = results.tracks else {
+        return (Vec::new(), 0);
+    };
+    let total = page.total;
+    let tracks = page
+        .items
+        .into_iter()
+        .filter(|track| !track.uri.is_empty() && !track.is_local && track.is_playable != Some(false))
+        .collect();
+    (tracks, total)
+}
+
+fn choose_random(mut tracks: Vec<Track>) -> Option<Track> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let index = rand::random_range(0..tracks.len());
+    Some(tracks.swap_remove(index))
+}
+
+async fn pick_random_track(client: &ApiClient) -> ApiResult<Option<Track>> {
+    const MAX_ATTEMPTS: usize = 3;
+    let current_year = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .year();
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let (query, offset) = {
+            let mut rng = rand::rng();
+            random_song_query(attempt, current_year, &mut rng)
+        };
+        let results = client.search_page(&query, &["track"], offset).await?;
+        let (tracks, _) = playable_tracks(results);
+        if let Some(track) = choose_random(tracks) {
+            return Ok(Some(track));
+        }
+    }
+    Ok(None)
 }
 
 /// The device a player command names, for those [`over_connect`] can send:
@@ -10865,5 +11025,58 @@ mod tests {
                 .try_iter()
                 .any(|event| matches!(event, Event::Playback(LocalPlayback::Failed(_))))
         );
+    }
+
+    #[test]
+    fn random_song_queries_cover_years_and_scripts_and_always_have_fallback() {
+        let mut rng = rand::rng();
+        let mut unique = std::collections::HashSet::new();
+        for _ in 0..80 {
+            let (query, offset) = random_song_query(0, 2026, &mut rng);
+            assert!(query.contains("year:"), "expected year filter in {query}");
+            assert!(offset < 80, "unexpected offset {offset}");
+            unique.insert(query);
+        }
+        assert!(unique.len() > 50, "expected high entropy, got {}", unique.len());
+        let (fallback, offset) = random_song_query(2, 2026, &mut rng);
+        assert_eq!(fallback.len(), 2);
+        assert!(fallback.ends_with('*'));
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn playable_tracks_drops_local_and_unplayable_items() {
+        let results = SearchResults {
+            tracks: Some(Page {
+                items: vec![
+                    Track {
+                        uri: "spotify:track:ok".into(),
+                        is_playable: Some(true),
+                        ..Default::default()
+                    },
+                    Track {
+                        uri: "spotify:track:blocked".into(),
+                        is_playable: Some(false),
+                        ..Default::default()
+                    },
+                    Track {
+                        uri: "spotify:local:a".into(),
+                        is_local: true,
+                        ..Default::default()
+                    },
+                    Track {
+                        uri: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                total: 42,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (tracks, total) = playable_tracks(results);
+        assert_eq!(total, 42);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, "spotify:track:ok");
     }
 }

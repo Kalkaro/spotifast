@@ -526,6 +526,7 @@ fastframe_icons::icons! {
         Clock => lucide "clock",
         Compass => "compass",
         Copy => lucide "copy",
+        Dices => "dices",
         Disc => "disc-3",
         Ellipsis => lucide "ellipsis",
         Expand => "expand",

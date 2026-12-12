@@ -34,12 +34,12 @@ const SEARCH_FLOOR: f32 = 130.0;
 // Keep the original 80-point minimum inside the page's own toolbar.
 const SEARCH_MIN: f32 = 80.0;
 /// Everything at the right end whose width never changes: the page padding,
-/// the avatar, the gap the account menu leaves, the three icon buttons, and
+/// the avatar, the gap the account menu leaves, the four icon buttons, and
 /// the spacing between them. The cursor stops at the left edge of the last
-/// button, so this counts three gaps, not four. The spinner and the badges
+/// button, so this counts four gaps, not five. The spinner and the badges
 /// are measured on top of it because they come and go.
 const RIGHT_CONTROLS_WIDTH: f32 =
-    super::widgets::PAGE_PADDING + AVATAR_SIZE + 4.0 + 3.0 * ICON_BUTTON_SIZE + 3.0 * ITEM_SPACING;
+    super::widgets::PAGE_PADDING + AVATAR_SIZE + 4.0 + 4.0 * ICON_BUTTON_SIZE + 4.0 * ITEM_SPACING;
 
 /// What precedes the field until the bar has drawn once: the page padding,
 /// the back and forward buttons and the gaps after them.
@@ -287,6 +287,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let remote_now = app
                 .now_playing()
                 .filter(|now| !now.local && !app.targets_own_soloist());
+            let remote = remote_now.is_some();
             let device_icon = remote_now
                 .as_ref()
                 .and_then(|now| now.device_kind.as_deref())
@@ -619,6 +620,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::ToggleWinampWindow);
                 }
+                let devices = theme::icon_button(
+                    ui,
+                    device_icon,
+                    ICON_BUTTON_ICON,
+                    if remote {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    },
+                    palette.text,
+                    &gettext(locale, "Connect to a device"),
+                );
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::unique(super::devices::BUTTON_RECT_ID),
+                        devices.rect,
+                    )
+                });
+                if devices.clicked() {
+                    app.actions.push(Action::ToggleDevicesPopup);
+                }
                 // A quiet spinner once the app has been at something in the
                 // background for a while, long enough that fast requests
                 // never flash it.
@@ -699,7 +721,7 @@ mod topbar_fit_tests {
 
     /// The narrowest bar the app can produce: a 760 px window, its sidebar,
     /// and the navigation buttons all taken out.
-    const NARROWEST_BAR: f32 = 398.0;
+    const NARROWEST_BAR: f32 = 398.0 + ICON_BUTTON_SIZE + ITEM_SPACING;
 
     fn right_end(room: f32, labelled: f32, icons: f32) -> f32 {
         let fit = topbar_fit(room, RIGHT_CONTROLS_WIDTH, labelled, icons);

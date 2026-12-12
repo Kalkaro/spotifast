@@ -973,6 +973,13 @@ pub struct App {
     /// still names it: a newer search or anything the user started since
     /// takes precedence over a search that finishes late.
     play_search_serial: u64,
+    /// True while a random-song search is in flight.
+    pub random_song_pending: bool,
+    /// Pre-rolled random track URIs so clicking Random starts playback with
+    /// zero search latency; refilled quietly one at a time in the background.
+    random_song_pool: std::collections::VecDeque<String>,
+    random_song_prefetch_in_flight: bool,
+    random_song_prefetch_after: Option<Instant>,
     last_album_queue: Option<(String, Instant)>,
     /// The account's playlist tree from Spotify, folders and all; empty
     /// until the session answers.
@@ -1637,6 +1644,10 @@ impl App {
             pending_queue_batches: HashMap::new(),
             album_queue_serial: 0,
             play_search_serial: 0,
+            random_song_pending: false,
+            random_song_pool: std::collections::VecDeque::new(),
+            random_song_prefetch_in_flight: false,
+            random_song_prefetch_after: None,
             last_album_queue: None,
             rootlist: Vec::new(),
             rootlist_cache: session.rootlist.clone(),
@@ -4028,6 +4039,10 @@ impl App {
         self.pending_album_queues.clear();
         self.pending_queue_batches.clear();
         self.last_album_queue = None;
+        self.random_song_pending = false;
+        self.random_song_pool.clear();
+        self.random_song_prefetch_in_flight = false;
+        self.random_song_prefetch_after = None;
         self.cover_uploads.clear();
         self.uploaded_covers.clear();
         // Questions about the signed-out account's playlists go with it.
@@ -4967,6 +4982,20 @@ impl App {
         }
 
         if self.is_connected() && !self.offline {
+            const RANDOM_SONG_POOL_TARGET: usize = 3;
+            if self.network_reachable
+                && self.user.is_some()
+                && self.random_song_pool.len() < RANDOM_SONG_POOL_TARGET
+                && !self.random_song_prefetch_in_flight
+            {
+                let now = Instant::now();
+                if self.random_song_prefetch_after.is_none_or(|at| now >= at) {
+                    self.random_song_prefetch_in_flight = true;
+                    self.backend.api(ApiRequest::PrefetchRandomSong);
+                } else if let Some(at) = self.random_song_prefetch_after {
+                    ctx.request_repaint_after(at - now);
+                }
+            }
             self.poll_remote_if_due();
             if let Some(due) = self.remote_recheck_at
                 && Instant::now() >= due
@@ -10186,6 +10215,54 @@ impl App {
                     ),
                 }
             }
+            ApiResponse::PlayRandomSong { serial, result } => {
+                if serial != self.play_search_serial {
+                    return;
+                }
+                self.random_song_pending = false;
+                match result {
+                    Ok(Some(track)) => {
+                        if let Some(id) = util::uri_id(&track.uri) {
+                            self.track_cache.insert(id.to_owned(), track.clone());
+                            self.track_used.insert(id.to_owned(), Instant::now());
+                        }
+                        self.actions.push(Action::PlayRandomSongMatch {
+                            uri: track.uri,
+                            serial,
+                        });
+                    }
+                    Ok(None) => {
+                        self.toast(gettext(self.locale, "Couldn't find a random song right now."));
+                    }
+                    Err(error) => self.toast_error(
+                        gettext(
+                            self.locale,
+                            "Couldn't pick a random song: {error}",
+                        )
+                        .replace("{error}", &error.to_string()),
+                    ),
+                }
+            }
+            ApiResponse::PrefetchRandomSong { result } => {
+                self.random_song_prefetch_in_flight = false;
+                match result {
+                    Ok(Some(track)) => {
+                        if let Some(id) = util::uri_id(&track.uri) {
+                            self.track_cache.insert(id.to_owned(), track.clone());
+                            self.track_used.insert(id.to_owned(), Instant::now());
+                        }
+                        if !self.random_song_pool.contains(&track.uri) {
+                            self.random_song_pool.push_back(track.uri);
+                        }
+                        self.random_song_prefetch_after =
+                            Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    Ok(None) | Err(_) => {
+                        self.random_song_prefetch_after =
+                            Some(Instant::now() + Duration::from_secs(30));
+                    }
+                }
+            }
             ApiResponse::SearchPlaylists {
                 query,
                 serial,
@@ -11417,6 +11494,7 @@ impl App {
     /// undo it when it answers.
     fn supersede_play_search(&mut self) {
         self.play_search_serial = self.play_search_serial.wrapping_add(1);
+        self.random_song_pending = false;
     }
 
     /// Replays a play that waited for the engine or the session. It keeps
@@ -12306,7 +12384,8 @@ impl App {
             | Action::PlayEpisode { .. }
             | Action::PlayFromRow { .. }
             | Action::ShufflePlay(_) => true,
-            Action::PlaySearchMatch { serial, .. } => *serial == self.play_search_serial,
+            Action::PlaySearchMatch { serial, .. }
+            | Action::PlayRandomSongMatch { serial, .. } => *serial == self.play_search_serial,
             Action::Previous => {
                 let position = if self.resume_only() {
                     self.resume_position_ms
@@ -13431,6 +13510,8 @@ impl App {
                 Action::PlayContext { .. }
                     | Action::PlaySearch { .. }
                     | Action::PlaySearchMatch { .. }
+                    | Action::PlayRandomSong
+                    | Action::PlayRandomSongMatch { .. }
                     | Action::PlayEpisode { .. }
                     | Action::PlayUris { .. }
                     | Action::PlayFromRow { .. }
@@ -13580,6 +13661,27 @@ impl App {
             Action::PlaySearchMatch { uri, serial } => {
                 if serial == self.play_search_serial {
                     self.play_request(PlayRequest::context(uri), false);
+                }
+            }
+            Action::PlayRandomSong => {
+                self.play_search_serial = self.play_search_serial.wrapping_add(1);
+                if let Some(uri) = self.random_song_pool.pop_front() {
+                    self.random_song_pending = false;
+                    // Refill the pool quietly right after starting playback.
+                    self.random_song_prefetch_after = None;
+                    let request = PlayRequest::tracks(vec![uri]).starting_at_index(0);
+                    self.play_request(request, false);
+                } else {
+                    self.random_song_pending = true;
+                    self.backend.api(ApiRequest::PlayRandomSong {
+                        serial: self.play_search_serial,
+                    });
+                }
+            }
+            Action::PlayRandomSongMatch { uri, serial } => {
+                if serial == self.play_search_serial {
+                    let request = PlayRequest::tracks(vec![uri]).starting_at_index(0);
+                    self.play_request(request, false);
                 }
             }
             Action::PlayUris { uris, index } => {
