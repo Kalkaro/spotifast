@@ -692,6 +692,94 @@ impl WideAnalyser {
     }
 }
 
+/// Number of bars in the compact playing indicator.
+pub const MINI_BARS: usize = 5;
+
+/// Adaptive 5-band spectrum analyser for the compact playing-bars indicator.
+///
+/// Reads the pre-volume audio tap, groups Winamp's 75 log-spaced semitone bands
+/// into five balanced musical bands (bass to treble), normalizes dynamically
+/// via automatic gain control so quiet and loud tracks both animate across the
+/// full bar height regardless of app volume, and smooths continuously by
+/// elapsed frame time for any display refresh rate.
+pub struct MiniBarsAnalyser {
+    fft: Fft,
+    wave: [f32; FFT_SAMPLES],
+    spectrum: [f32; SPECTRUM_BINS],
+    levels: [f32; MINI_BARS],
+    agc_peak: f32,
+    last: Option<Instant>,
+}
+
+impl Default for MiniBarsAnalyser {
+    fn default() -> Self {
+        Self {
+            fft: Fft::new(FFT_SAMPLES),
+            wave: [0.0; FFT_SAMPLES],
+            spectrum: [0.0; SPECTRUM_BINS],
+            levels: [0.0; MINI_BARS],
+            agc_peak: 0.35,
+            last: None,
+        }
+    }
+}
+
+impl MiniBarsAnalyser {
+    const RANGES: [(usize, usize, f32); MINI_BARS] = [
+        (0, 10, 0.72),
+        (10, 24, 0.95),
+        (24, 40, 1.18),
+        (40, 56, 1.42),
+        (56, 72, 1.70),
+    ];
+    const NOISE_FLOOR: f32 = 0.20;
+
+    pub fn step(&mut self, samples: &[f32], now: Instant) -> [f32; MINI_BARS] {
+        let dt = self
+            .last
+            .map_or(0.016_667, |last| {
+                now.saturating_duration_since(last)
+                    .min(Duration::from_millis(50))
+                    .as_secs_f32()
+            });
+        self.last = Some(now);
+
+        self.wave.fill(0.0);
+        for (slot, sample) in self.wave.iter_mut().zip(samples) {
+            *slot = sample * CHANNEL_SUM;
+        }
+        self.fft.spectrum(&self.wave, &mut self.spectrum);
+        let columns = bands(&self.spectrum);
+
+        let mut raw = [0.0_f32; MINI_BARS];
+        for (band, &(start, end, weight)) in Self::RANGES.iter().enumerate() {
+            let slice = &columns[start..end];
+            let mean = slice.iter().sum::<f32>() / slice.len().max(1) as f32;
+            let peak = slice.iter().copied().fold(0.0_f32, f32::max);
+            raw[band] = (0.6 * peak + 0.4 * mean) * weight;
+        }
+
+        let frame_peak = raw.iter().copied().fold(0.0_f32, f32::max);
+        let agc_rate = if frame_peak > self.agc_peak { 14.0 } else { 0.9 };
+        let agc_alpha = 1.0 - (-dt * agc_rate).exp();
+        self.agc_peak += (frame_peak - self.agc_peak) * agc_alpha;
+        let denom = self.agc_peak.max(Self::NOISE_FLOOR);
+
+        let attack = 1.0 - (-dt * 28.0).exp();
+        let release = 1.0 - (-dt * 9.0).exp();
+        for (level, energy) in self.levels.iter_mut().zip(raw) {
+            let normalized = ((energy - 0.05).max(0.0) / denom).clamp(0.0, 1.0);
+            let target = normalized.powf(0.75);
+            let alpha = if target > *level { attack } else { release };
+            *level += (target - *level) * alpha;
+            if *level < 0.005 {
+                *level = 0.0;
+            }
+        }
+        self.levels
+    }
+}
+
 /// The player bar's waveform: Winamp's scope, every seventh sample with
 /// nothing smoothed or lined up, so it trembles as Winamp's does, for
 /// `points` columns instead of seventy-five. Each value runs from -1 to 1
@@ -1099,5 +1187,44 @@ mod tests {
             assert!(analyser.peaks()[band] >= levels[band]);
         }
         assert!(analyser.peaks()[band] < top - 0.2);
+    }
+
+    #[test]
+    fn mini_bars_follow_frequency_and_normalize_quiet_and_loud_tones() {
+        let start = Instant::now();
+        let silence = vec![0.0; FFT_SAMPLES];
+        let mut silent = MiniBarsAnalyser::default();
+        let quiet_levels = silent.step(&silence, start);
+        assert_eq!(quiet_levels, [0.0; MINI_BARS]);
+
+        let low = sine(150.0, 0.5, FFT_SAMPLES);
+        let mut bass_analyser = MiniBarsAnalyser::default();
+        let mut bass = [0.0; MINI_BARS];
+        for i in 0..20 {
+            bass = bass_analyser.step(&low, start + STEP * i);
+        }
+        assert!(bass[0] > 0.6 && bass[0] > bass[4] + 0.3, "{bass:?}");
+
+        let high = sine(7000.0, 0.5, FFT_SAMPLES);
+        let mut treble_analyser = MiniBarsAnalyser::default();
+        let mut treble = [0.0; MINI_BARS];
+        for i in 0..20 {
+            treble = treble_analyser.step(&high, start + STEP * i);
+        }
+        assert!(treble[4] > 0.6 && treble[4] > treble[0] + 0.3, "{treble:?}");
+
+        // Adaptive gain control brings a quieter signal into the same active range.
+        let soft = sine(1000.0, 0.12, FFT_SAMPLES);
+        let loud = sine(1000.0, 0.85, FFT_SAMPLES);
+        let mut a_soft = MiniBarsAnalyser::default();
+        let mut a_loud = MiniBarsAnalyser::default();
+        let (mut l_soft, mut l_loud) = ([0.0; MINI_BARS], [0.0; MINI_BARS]);
+        for i in 0..40 {
+            l_soft = a_soft.step(&soft, start + STEP * i);
+            l_loud = a_loud.step(&loud, start + STEP * i);
+        }
+        let max_soft = l_soft.into_iter().fold(0.0_f32, f32::max);
+        let max_loud = l_loud.into_iter().fold(0.0_f32, f32::max);
+        assert!(max_soft > 0.6 && max_loud > 0.6, "soft={max_soft}, loud={max_loud}");
     }
 }
