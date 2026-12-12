@@ -190,8 +190,9 @@ while it plays from a playlist you can edit.
 ## Viewing cover artwork
 
 Click the cover at the top of a playlist, album, artist, or podcast page to
-see it enlarged, at the largest size Spotify has. Click anywhere or press
-`Esc` to return to the page.
+see it enlarged, at the largest size Spotify has. The cover in the player bar
+opens the same way, and the song's title opens its album. Click anywhere or
+press `Esc` to return.
 
 ## Links in playlist descriptions
 
