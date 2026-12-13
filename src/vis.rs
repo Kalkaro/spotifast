@@ -752,13 +752,14 @@ impl Default for MiniBarsAnalyser {
 
 impl MiniBarsAnalyser {
     const RANGES: [(usize, usize, f32); MINI_BARS] = [
-        (0, 12, 0.72),
-        (12, 24, 0.95),
-        (24, 36, 1.18),
-        (36, 48, 1.42),
-        (48, 68, 1.70),
+        (0, 12, 0.85),
+        (12, 24, 1.15),
+        (24, 36, 1.45),
+        (36, 48, 1.80),
+        (48, 68, 2.35),
     ];
-    const NOISE_FLOOR: f32 = 0.20;
+    const NOISE_FLOOR: f32 = 0.12;
+    const SENSITIVITY: f32 = 1.65;
 
     pub fn step(&mut self, samples: &[f32], now: Instant) -> [f32; MINI_BARS] {
         let dt = self
@@ -782,20 +783,23 @@ impl MiniBarsAnalyser {
             let slice = &columns[start..end];
             let mean = slice.iter().sum::<f32>() / slice.len().max(1) as f32;
             let peak = slice.iter().copied().fold(0.0_f32, f32::max);
-            raw[band] = (0.6 * peak + 0.4 * mean) * weight;
+            raw[band] = (0.65 * peak + 0.35 * mean) * weight;
         }
 
         let frame_peak = raw.iter().copied().fold(0.0_f32, f32::max);
-        let agc_rate = if frame_peak > self.agc_peak { 14.0 } else { 0.9 };
+        let frame_mean = raw.iter().sum::<f32>() / MINI_BARS as f32;
+        let agc_target = 0.55 * frame_peak + 0.45 * frame_mean;
+        let agc_rate = if agc_target > self.agc_peak { 4.5 } else { 1.2 };
         let agc_alpha = 1.0 - (-dt * agc_rate).exp();
-        self.agc_peak += (frame_peak - self.agc_peak) * agc_alpha;
+        self.agc_peak += (agc_target - self.agc_peak) * agc_alpha;
         let denom = self.agc_peak.max(Self::NOISE_FLOOR);
 
-        let attack = 1.0 - (-dt * 28.0).exp();
-        let release = 1.0 - (-dt * 9.0).exp();
+        let attack = 1.0 - (-dt * 36.0).exp();
+        let release = 1.0 - (-dt * 11.0).exp();
         for (level, energy) in self.levels.iter_mut().zip(raw) {
-            let normalized = ((energy - 0.05).max(0.0) / denom).clamp(0.0, 1.0);
-            let target = normalized.powf(0.75);
+            let normalized =
+                (((energy - 0.02).max(0.0) / denom) * Self::SENSITIVITY).clamp(0.0, 1.0);
+            let target = normalized.powf(0.58);
             let alpha = if target > *level { attack } else { release };
             *level += (target - *level) * alpha;
             if *level < 0.005 {
