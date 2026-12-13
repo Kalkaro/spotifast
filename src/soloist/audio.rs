@@ -664,6 +664,8 @@ mod pipewire {
         clients: HashMap<u32, u32>,
         nodes: HashMap<u32, u32>,
         names: HashMap<u32, String>,
+        output_streams: HashSet<u32>,
+        serials: HashMap<u32, String>,
         links: HashMap<u32, (u32, u32)>,
         /// Other processes running the child's own program: Soloist starts
         /// one, in a session of its own, so it is not the child by PID.
@@ -719,6 +721,31 @@ mod pipewire {
                 .get(&link)
                 .and_then(|(from, _)| self.names.get(from))
                 .map_or("an unnamed node", String::as_str)
+        }
+
+        /// Finds Soloist's own PipeWire audio output stream node when an
+        /// external router (e.g. qpwgraph) links it directly to speakers
+        /// instead of Spotifast's virtual sink.
+        fn child_output_node(&self, pid: u32) -> Option<(u32, String)> {
+            if pid == 0 {
+                return None;
+            }
+            self.output_streams
+                .iter()
+                .find(|node| {
+                    self.nodes
+                        .get(node)
+                        .and_then(|client| self.clients.get(client))
+                        .is_some_and(|owner| *owner == pid || self.helpers.contains(owner))
+                })
+                .map(|&node| {
+                    let target = self
+                        .serials
+                        .get(&node)
+                        .cloned()
+                        .unwrap_or_else(|| node.to_string());
+                    (node, target)
+                })
         }
 
         /// Sorts out which clients run the child's program, by its executable
@@ -1489,7 +1516,7 @@ mod pipewire {
             frame
         }
         /// Silent, leaving the queue alone, unless it is to `play`.
-        fn block(&mut self, bytes: &mut [u8], percent: u8, play: bool) {
+        fn block(&mut self, bytes: &mut [u8], percent: u8, play: bool, tap_active: bool) {
             let count = bytes.len() / 8 * 2;
             self.block[..count].fill(0.0);
             if play {
@@ -1500,19 +1527,21 @@ mod pipewire {
             }
             let samples = &mut self.block[..count];
             self.eq.apply(samples);
-            if let Some(resampler) = &mut self.tap_resampler {
-                for (narrow, sample) in self.narrow.iter_mut().zip(samples.iter()) {
-                    *narrow = *sample as f32;
+            if tap_active {
+                if let Some(resampler) = &mut self.tap_resampler {
+                    for (narrow, sample) in self.narrow.iter_mut().zip(samples.iter()) {
+                        *narrow = *sample as f32;
+                    }
+                    self.tapped_narrow.clear();
+                    resampler.process_into(&self.narrow[..count], &mut self.tapped_narrow);
+                    for (wide, sample) in self.tapped.iter_mut().zip(&self.tapped_narrow) {
+                        *wide = f64::from(*sample);
+                    }
+                    self.tap
+                        .try_push(&self.tapped[..self.tapped_narrow.len()], 1.0);
+                } else {
+                    self.tap.try_push(samples, 1.0);
                 }
-                self.tapped_narrow.clear();
-                resampler.process_into(&self.narrow[..count], &mut self.tapped_narrow);
-                for (wide, sample) in self.tapped.iter_mut().zip(&self.tapped_narrow) {
-                    *wide = f64::from(*sample);
-                }
-                self.tap
-                    .try_push(&self.tapped[..self.tapped_narrow.len()], 1.0);
-            } else {
-                self.tap.try_push(samples, 1.0);
             }
             // Matches Soloist's native PipeWire curve: 50% is 0.125 gain.
             let wanted = (f64::from(percent.min(100)) / 100.0).powi(3);
@@ -1664,9 +1693,153 @@ mod pipewire {
                 &self.stats.held_frames
             };
             Stats::add(moved, frames);
+            let tap_active = self.owned.load(Ordering::Acquire);
             for block in bytes.chunks_mut(CHUNK * 4) {
-                chain.block(block, percent, play);
+                chain.block(block, percent, play, tap_active);
             }
+        }
+    }
+
+    /// Extracts the effective linear gain (`channelVolumes * volume`, or `0.0`
+    /// when muted) from a PipeWire `ParamType::Props` pod.
+    fn parse_node_volume(param: &spa::pod::Pod) -> Option<f32> {
+        let (_, spa::pod::Value::Object(obj)) =
+            spa::pod::deserialize::PodDeserializer::deserialize_any_from(param.as_bytes()).ok()?
+        else {
+            return None;
+        };
+        let mut channel_vol: Option<f32> = None;
+        let mut master_vol: Option<f32> = None;
+        let mut muted = false;
+        let mut saw_any = false;
+        for prop in obj.properties {
+            if prop.key == spa::sys::SPA_PROP_channelVolumes {
+                if let spa::pod::Value::ValueArray(spa::pod::ValueArray::Float(vols)) = prop.value
+                    && let Some(max) = vols.into_iter().reduce(f32::max)
+                {
+                    channel_vol = Some(max);
+                    saw_any = true;
+                }
+            } else if prop.key == spa::sys::SPA_PROP_volume {
+                if let spa::pod::Value::Float(v) = prop.value {
+                    master_vol = Some(v);
+                    saw_any = true;
+                }
+            } else if prop.key == spa::sys::SPA_PROP_mute {
+                if let spa::pod::Value::Bool(m) = prop.value {
+                    muted = m;
+                    saw_any = true;
+                }
+            }
+        }
+        saw_any.then(|| {
+            if muted {
+                0.0
+            } else {
+                channel_vol.unwrap_or(1.0) * master_vol.unwrap_or(1.0)
+            }
+        })
+    }
+
+    /// Passive PipeWire capture stream attached directly to Soloist's own
+    /// output stream whenever an external patchbay (such as qpwgraph) routes
+    /// Soloist straight to speakers, bypassing Spotifast's virtual sink.
+    struct PassiveTap {
+        node_id: u32,
+        // Drop the listener before the stream proxy so PipeWire removes the
+        // realtime callback before freeing the stream.
+        _listener: pw::stream::StreamListener<()>,
+        _stream: pw::stream::StreamRc,
+    }
+
+    impl PassiveTap {
+        fn connect(
+            core: &pw::core::CoreRc,
+            name: &str,
+            node_id: u32,
+            target_serial: &str,
+            audio: Arc<Audio>,
+            volume_bits: Arc<AtomicU32>,
+        ) -> anyhow::Result<Self> {
+            let stream = pw::stream::StreamRc::new(
+                core.clone(),
+                "Soloist tap",
+                properties! {
+                    "media.type" => "Audio",
+                    "media.category" => "Capture",
+                    "media.role" => "Music",
+                    "node.name" => format!("{name}.tap"),
+                    "node.description" => "Spotifast audio tap",
+                    "node.passive" => "true",
+                    "node.dont-reconnect" => "true",
+                    "node.hidden" => "true",
+                    "target.object" => target_serial,
+                    "audio.position" => "[ FL FR ]",
+                },
+            )?;
+
+            let mut scratch = Box::new([0.0_f64; CHUNK]);
+            let listener = stream
+                .add_local_listener::<()>()
+                .process(realtime(move |stream, _| {
+                    if audio.owned.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(mut buffer) = stream.dequeue_buffer() else {
+                        return;
+                    };
+                    let datas = buffer.datas_mut();
+                    let Some(data) = datas.first_mut() else {
+                        return;
+                    };
+                    let offset = data.chunk().offset() as usize;
+                    let size = data.chunk().size() as usize;
+                    let Some(bytes) = data
+                        .data()
+                        .and_then(|bytes| bytes.get(offset..offset.saturating_add(size)))
+                    else {
+                        return;
+                    };
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    let inv_gain = if vol > 1e-6 { 1.0 / f64::from(vol) } else { 0.0 };
+                    let samples = bytes.as_chunks::<4>().0;
+                    let stereo = samples.len() / 2 * 2;
+                    for chunk in samples[..stereo].chunks(scratch.len()) {
+                        for (dst, raw) in scratch.iter_mut().zip(chunk) {
+                            let s = f64::from(f32::from_le_bytes(*raw)) * inv_gain;
+                            *dst = s.clamp(-2.0, 2.0);
+                        }
+                        audio.tap.try_push(&scratch[..chunk.len()], 1.0);
+                    }
+                }))
+                .register()?;
+
+            let mut format = spa::param::audio::AudioInfoRaw::new();
+            format.set_format(spa::param::audio::AudioFormat::F32LE);
+            format.set_channels(2);
+            format.set_rate(RATE as u32);
+            let value = spa::pod::Value::Object(spa::pod::Object {
+                type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+                id: spa::param::ParamType::EnumFormat.as_raw(),
+                properties: format.into(),
+            });
+            let bytes = spa::pod::serialize::PodSerializer::serialize(
+                std::io::Cursor::new(Vec::new()),
+                &value,
+            )?
+            .0
+            .into_inner();
+            let mut params = [spa::pod::Pod::from_bytes(&bytes)
+                .ok_or_else(|| anyhow::anyhow!("Invalid tap audio format"))?];
+            let flags = pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS;
+            stream.connect(spa::utils::Direction::Input, None, flags, &mut params)?;
+            Ok(Self {
+                node_id,
+                _listener: listener,
+                _stream: stream,
+            })
         }
     }
 
@@ -1729,6 +1902,17 @@ mod pipewire {
         let removed_clients = clients;
         let leaving = Rc::new(RefCell::new(Leaving::default()));
         let left = leaving.clone();
+        // Live channelVolumes for Soloist's own PipeWire output node, used to
+        // invert stream gain when passively tapping a bypassed route.
+        let node_volumes: Rc<RefCell<HashMap<u32, Arc<AtomicU32>>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let added_volumes = node_volumes.clone();
+        let removed_volumes = node_volumes.clone();
+        let bound_nodes = Rc::new(RefCell::new(HashMap::new()));
+        let added_nodes = bound_nodes.clone();
+        let removed_nodes = bound_nodes;
+        let leaving_nodes = Rc::new(RefCell::new(Leaving::default()));
+        let left_nodes = leaving_nodes.clone();
 
         let _registry_listener = registry
             .add_listener_local()
@@ -1777,6 +1961,51 @@ mod pipewire {
                         if let Some(name) = props.get("node.name") {
                             graph.names.insert(global.id, name.to_owned());
                         }
+                        if props.get("media.class") == Some("Stream/Output/Audio") {
+                            graph.output_streams.insert(global.id);
+                            if let Some(serial) = props.get("object.serial") {
+                                graph.serials.insert(global.id, serial.to_owned());
+                            }
+                            let is_soloist = props.get("node.name") == Some("spotify")
+                                || props.get("application.process.binary") == Some("soloist");
+                            if is_soloist
+                                && let Some(registry) = weak_registry.upgrade()
+                                && let Ok(node) = registry.bind::<pw::node::Node, _>(global)
+                            {
+                                let vol_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+                                added_volumes
+                                    .borrow_mut()
+                                    .insert(global.id, vol_bits.clone());
+                                let listener = node
+                                    .add_listener_local()
+                                    .param(move |_, param_type, _, _, param| {
+                                        if param_type == spa::param::ParamType::Props
+                                            && let Some(param) = param
+                                            && let Some(vol) = parse_node_volume(param)
+                                        {
+                                            vol_bits.store(vol.to_bits(), Ordering::Relaxed);
+                                        }
+                                    })
+                                    .register();
+                                node.subscribe_params(&[spa::param::ParamType::Props]);
+                                node.enum_params(
+                                    0,
+                                    Some(spa::param::ParamType::Props),
+                                    0,
+                                    u32::MAX,
+                                );
+                                let gone = Rc::new(Cell::new(false));
+                                let removed = gone.clone();
+                                let proxy = node
+                                    .upcast_ref()
+                                    .add_listener_local()
+                                    .removed(move || removed.set(true))
+                                    .register();
+                                added_nodes
+                                    .borrow_mut()
+                                    .insert(global.id, (gone, (node, listener, proxy)));
+                            }
+                        }
                     }
                     pw::types::ObjectType::Link => {
                         if let (Some(from), Some(to)) =
@@ -1794,10 +2023,16 @@ mod pipewire {
                 graph.clients.remove(&id);
                 graph.nodes.remove(&id);
                 graph.names.remove(&id);
+                graph.output_streams.remove(&id);
+                graph.serials.remove(&id);
                 graph.links.remove(&id);
                 removed_gate(&graph);
+                removed_volumes.borrow_mut().remove(&id);
                 if let Some((gone, client)) = removed_clients.borrow_mut().remove(&id) {
                     left.borrow_mut().add(gone, client);
+                }
+                if let Some((gone, node)) = removed_nodes.borrow_mut().remove(&id) {
+                    left_nodes.borrow_mut().add(gone, node);
                 }
             })
             .register();
@@ -1830,7 +2065,7 @@ mod pipewire {
             output_properties.insert("target.object", target);
             output_properties.insert("node.dont-fallback", "true");
         }
-        let output = pw::stream::StreamRc::new(core, "Soloist output", output_properties)?;
+        let output = pw::stream::StreamRc::new(core.clone(), "Soloist output", output_properties)?;
         let readiness = Rc::new((Cell::new(0u8), RefCell::new(Some(ready))));
         let ready_input = readiness.clone();
         let input_state = state.clone();
@@ -2023,12 +2258,17 @@ mod pipewire {
         let strangers = RefCell::new(Strangers::default());
         let refused = Cell::new(0u32);
         let reported = Cell::new(Instant::now());
+        let passive_core = core;
+        let passive_name = name.to_owned();
+        let passive_tap: RefCell<Option<PassiveTap>> = RefCell::new(None);
         let timer = mainloop.loop_().add_timer(move |_| {
             if state.stop.load(Ordering::Acquire) || state.failed.load(Ordering::Acquire) {
+                passive_tap.borrow_mut().take();
                 done.quit();
                 return;
             }
             leaving.borrow_mut().settle();
+            leaving_nodes.borrow_mut().settle();
             state
                 .delay_ms
                 .store(timer_audio.stats.delay_ms(), Ordering::Relaxed);
@@ -2104,6 +2344,53 @@ mod pipewire {
                     state.fail("the streams would not change state");
                     done.quit();
                 }
+            }
+            // When an external patchbay (e.g. qpwgraph) routes Soloist's
+            // stream directly to speakers instead of our virtual sink, attach
+            // a passive parallel capture tap so visualizers still follow the
+            // real pre-volume music without disturbing the user's routing.
+            if route != Route::Owned && playing && child != 0 {
+                let mut target = graph.borrow().child_output_node(child);
+                if target.is_none() {
+                    graph.borrow_mut().note_helpers(child);
+                    target = graph.borrow().child_output_node(child);
+                }
+                if let Some((child_node, target_serial)) = target {
+                    let needs_connect = passive_tap
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|tap| tap.node_id != child_node);
+                    if needs_connect {
+                        passive_tap.borrow_mut().take();
+                        let vol_bits = node_volumes
+                            .borrow()
+                            .get(&child_node)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(AtomicU32::new(1.0_f32.to_bits())));
+                        match PassiveTap::connect(
+                            &passive_core,
+                            &passive_name,
+                            child_node,
+                            &target_serial,
+                            timer_audio.clone(),
+                            vol_bits,
+                        ) {
+                            Ok(tap) => {
+                                log::info!(
+                                    "Attached passive audio tap to Soloist node {child_node} ({target_serial})"
+                                );
+                                *passive_tap.borrow_mut() = Some(tap);
+                            }
+                            Err(err) => {
+                                log::debug!("Passive Soloist audio tap failed: {err}");
+                            }
+                        }
+                    }
+                } else {
+                    passive_tap.borrow_mut().take();
+                }
+            } else {
+                passive_tap.borrow_mut().take();
             }
         });
         timer

@@ -64,6 +64,7 @@
               apple-sdk
             ]
             ++ lib.optionals stdenv.hostPlatform.isLinux [
+              mold
               dbus
               alsa-lib
               pipewire
@@ -75,6 +76,7 @@
               libxi
               libxrandr
             ];
+          RUSTFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
           # The GUI dlopens its Wayland, X11 and GL libraries at run time.
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
             pkgs.lib.makeLibraryPath (
@@ -148,6 +150,7 @@
               '';
               # Fork patches intentionally change UI behaviours that upstream's UI tests pin.
               doCheck = false;
+              RUSTFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
 
               nativeBuildInputs =
                 with pkgs;
@@ -158,7 +161,7 @@
                   cmake
                   rustPlatform.bindgenHook
                 ]
-                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ makeWrapper ]
+                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ makeWrapper mold ]
                 ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
                   rcodesign
                   icnsify

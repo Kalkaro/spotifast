@@ -37,7 +37,7 @@ pub fn paint_playing_bars(ui: &Ui, app: &App, rect: Rect, color: Color32) {
 
     let levels = mini_bars_levels(ui, app, animate);
     let center = rect.center();
-    let bar_w = 2.5;
+    let bar_w = 2.6;
     let gap = 1.6;
     let max_h = 13.0;
     let min_h = 3.0;

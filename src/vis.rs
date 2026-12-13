@@ -7,7 +7,8 @@
 //! the spectrum and scope use mono samples.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use librespot_playback::audio_backend::{Sink, SinkResult};
@@ -49,12 +50,21 @@ const CHANNEL_SUM: f32 = 2.0;
 /// Winamp's own scale on every magnitude.
 const SPEC_SCALE: f32 = 0.5;
 
+fn tap_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    Instant::now().duration_since(*epoch).as_millis() as u64 + 1
+}
+
 /// The last half second of sound, shared between the player's thread and
 /// the visualiser. The mono mix stays in this process for the skin's
 /// analyser; the stereo sound goes to a shared-memory ring for the MilkDrop
 /// child process, when one is running.
 pub struct AudioTap {
     samples: Mutex<VecDeque<f32>>,
+    /// Monotonic millisecond stamp of the most recent pushed samples (`0` when
+    /// empty or cleared), so UI visualizers can detect a live passive tap.
+    last_push_ms: AtomicU64,
     /// The ring the MilkDrop child reads, attached while its window is open.
     #[cfg(feature = "milkdrop")]
     shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
@@ -74,6 +84,7 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),
+            last_push_ms: AtomicU64::new(0),
             #[cfg(feature = "milkdrop")]
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
@@ -102,6 +113,9 @@ impl AudioTap {
     /// Adds scaled stereo samples to the mono analyser buffer and, when
     /// attached, MilkDrop's stereo shared-memory rings.
     pub fn push(&self, interleaved: &[f64], gain: f32) {
+        if !interleaved.is_empty() {
+            self.last_push_ms.store(tap_now_ms(), Ordering::Relaxed);
+        }
         let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
         record_mono(&mut samples, interleaved, gain);
         drop(samples);
@@ -125,6 +139,9 @@ impl AudioTap {
     /// which is better than the sound waiting for the picture.
     #[cfg(target_os = "linux")]
     pub fn try_push(&self, interleaved: &[f64], gain: f32) {
+        if !interleaved.is_empty() {
+            self.last_push_ms.store(tap_now_ms(), Ordering::Relaxed);
+        }
         if let Ok(mut samples) = self.samples.try_lock() {
             record_mono(&mut samples, interleaved, gain);
         }
@@ -143,9 +160,17 @@ impl AudioTap {
     /// `clear` for a realtime thread, when it can have the lock.
     #[cfg(target_os = "linux")]
     pub fn try_clear(&self) {
+        self.last_push_ms.store(0, Ordering::Relaxed);
         if let Ok(mut samples) = self.samples.try_lock() {
             samples.clear();
         }
+    }
+
+    /// Whether audio samples have been pushed into this tap within the last
+    /// half second.
+    pub fn has_recent_audio(&self) -> bool {
+        let last = self.last_push_ms.load(Ordering::Relaxed);
+        last != 0 && tap_now_ms().saturating_sub(last) <= 600
     }
 
     /// The `count` samples ending `lag` samples before the newest, with
@@ -166,6 +191,7 @@ impl AudioTap {
     }
 
     pub fn clear(&self) {
+        self.last_push_ms.store(0, Ordering::Relaxed);
         self.samples
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -726,11 +752,11 @@ impl Default for MiniBarsAnalyser {
 
 impl MiniBarsAnalyser {
     const RANGES: [(usize, usize, f32); MINI_BARS] = [
-        (0, 10, 0.72),
-        (10, 24, 0.95),
-        (24, 40, 1.18),
-        (40, 56, 1.42),
-        (56, 72, 1.70),
+        (0, 12, 0.72),
+        (12, 24, 0.95),
+        (24, 36, 1.18),
+        (36, 48, 1.42),
+        (48, 68, 1.70),
     ];
     const NOISE_FLOOR: f32 = 0.20;
 
