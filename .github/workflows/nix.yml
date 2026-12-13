@@ -20,4 +20,6 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           # Only push the final package closure; pushing the Rust toolchain would fill the cache.
           skipPush: true
-      - run: cachix push kalkaro "$(nix build -L --print-out-paths)"
+      - run: |
+          cachix push kalkaro "$(nix build -L --print-out-paths .#spotifast-deps)"
+          cachix push kalkaro "$(nix build -L --print-out-paths)"

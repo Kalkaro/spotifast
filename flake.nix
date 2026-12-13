@@ -18,6 +18,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -25,6 +26,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      crane,
       ...
     }:
     let
@@ -101,100 +103,109 @@
       packages = forAllSystems (
         pkgs:
         let
-          spotifast =
-            let
-              toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-              rustPlatform = pkgs.makeRustPlatform {
-                cargo = toolchain;
-                rustc = toolchain;
-              };
-              runtimeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
+          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+          version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
+          runtimeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
+            with pkgs;
+            [
+              dbus
+              libxkbcommon
+              wayland
+              libGL
+              libx11
+              libxcursor
+              libxi
+              libxrandr
+              # Soloist, started as a child, dlopens libpulse when it plays.
+              libpulseaudio
+            ]
+          );
+          # Read straight from the lock file, so a dependency update needs
+          # no vendor hash. Git dependencies are fetched by their pinned
+          # commit, which needs no hash either.
+          rawVendor = pkgs.rustPlatform.importCargoLock {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          # projectm-sys only searches lib, while CMake may otherwise install to lib64.
+          # egui's scroll_area fix prevents clipped scrollbars from shifting.
+          cargoVendorDir = pkgs.runCommand "spotifast-${version}-vendor-patched" { } ''
+            mkdir -p "$out"
+            cp -a ${rawVendor}/* "$out/"
+            chmod -R u+w "$out"
+            sed "s|@vendor@|$out|g; s|${rawVendor}|$out|g; s|directory = \"cargo-vendor-dir\"|directory = \"$out\"|g" "${rawVendor}/.cargo/config.toml" > "$out/config.toml"
+            for dir in "$out"/projectm-sys-* "$out"/egui-*; do
+              target=$(readlink -f "$dir")
+              rm "$dir"
+              cp -r "$target" "$dir"
+              chmod -R u+w "$dir"
+            done
+            substituteInPlace "$out"/projectm-sys-*/build.rs \
+              --replace-fail \
+              '.define("BUILD_SHARED_LIBS", build_shared_libs)' \
+              '.define("CMAKE_INSTALL_LIBDIR", "lib").define("BUILD_SHARED_LIBS", build_shared_libs)'
+            substituteInPlace "$out"/egui-*/src/containers/scroll_area.rs \
+              --replace-fail \
+              'if ui.clip_rect().max[1 - d] - outer_margin < max_cross {' \
+              'if outer_rect.intersect(ui.clip_rect()).is_positive() && ui.clip_rect().max[1 - d] - outer_margin < max_cross {'
+          '';
+          commonArgs = {
+            pname = "spotifast";
+            inherit version cargoVendorDir;
+            src = self;
+            strictDeps = true;
+            # Fork patches intentionally change UI behaviours that upstream's UI tests pin.
+            doCheck = false;
+            dontUseCmakeConfigure = true;
+            CARGO_PROFILE_RELEASE_LTO = "off";
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+            RUSTFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
+
+            nativeBuildInputs =
+              with pkgs;
+              [
+                pkg-config
+                # libprojectM (MilkDrop) is built from source by CMake, and
+                # its bindings by bindgen, which needs libclang.
+                cmake
+                rustPlatform.bindgenHook
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ makeWrapper mold ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+                rcodesign
+                icnsify
+              ];
+            buildInputs =
+              pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
                 with pkgs;
                 [
-                  dbus
-                  libxkbcommon
-                  wayland
+                  alsa-lib
+                  libpulseaudio
+                  pipewire
+                  # libprojectM links OpenGL directly and its GL loader needs
+                  # X11 headers while it is built.
                   libGL
                   libx11
-                  libxcursor
-                  libxi
-                  libxrandr
-                  # Soloist, started as a child, dlopens libpulse when it plays.
-                  libpulseaudio
                 ]
-              );
-            in
-            rustPlatform.buildRustPackage rec {
-              pname = "spotifast";
-              version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
-              src = self;
-
-              # Read straight from the lock file, so a dependency update needs
-              # no vendor hash. Git dependencies are fetched by their pinned
-              # commit, which needs no hash either.
-              cargoLock = {
-                lockFile = ./Cargo.lock;
-                allowBuiltinFetchGit = true;
-              };
-              # projectm-sys only searches lib, while CMake may otherwise install to lib64.
-              # egui's scroll_area fix prevents clipped scrollbars from shifting.
-              postPatch = ''
-                substituteInPlace "$cargoDepsCopy"/projectm-sys-*/build.rs \
-                  --replace-fail \
-                  '.define("BUILD_SHARED_LIBS", build_shared_libs)' \
-                  '.define("CMAKE_INSTALL_LIBDIR", "lib").define("BUILD_SHARED_LIBS", build_shared_libs)'
-                substituteInPlace "$cargoDepsCopy"/egui-*/src/containers/scroll_area.rs \
-                  --replace-fail \
-                  'if ui.clip_rect().max[1 - d] - outer_margin < max_cross {' \
-                  'if outer_rect.intersect(ui.clip_rect()).is_positive() && ui.clip_rect().max[1 - d] - outer_margin < max_cross {'
+              )
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+          };
+          # Cached across src/ edits: only rebuilds when Cargo.toml / Cargo.lock change.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              pname = "spotifast-deps";
+              cargoCheckCommand = "true";
+            }
+          );
+          spotifast = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              preBuild = ''
+                rm -f target/release/deps/*projectm_sys*
               '';
-              # Fork patches intentionally change UI behaviours that upstream's UI tests pin.
-              doCheck = false;
-              RUSTFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
-
-              nativeBuildInputs =
-                with pkgs;
-                [
-                  pkg-config
-                  # libprojectM (MilkDrop) is built from source by CMake, and
-                  # its bindings by bindgen, which needs libclang.
-                  cmake
-                  rustPlatform.bindgenHook
-                ]
-                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ makeWrapper mold ]
-                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-                  rcodesign
-                  icnsify
-                ];
-              # The command-alias regression starts its own bus, isolated from
-              # the listener's desktop and running application.
-              nativeCheckInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.dbus ];
-              # It starts an orphan process from a copied binary, which never
-              # comes up in the build sandbox. CI runs it outside Nix.
-              checkFlags = [ "--skip=soloist::tests::reclaims_a_leftover_soloist_from_this_installation" ];
-              buildInputs =
-                pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
-                  with pkgs;
-                  [
-                    alsa-lib
-                    libpulseaudio
-                    pipewire
-                    # libprojectM links OpenGL directly and its GL loader needs
-                    # X11 headers while it is built.
-                    libGL
-                    libx11
-                  ]
-                )
-                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
-
-              # Nix's Rust check hook deliberately points SSL_CERT_FILE at a
-              # missing path. The librespot proxy regression test constructs a
-              # TLS connector before asserting its CONNECT request, so give the
-              # test an explicit, sandboxed trust store.
-              preCheck = ''
-                export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-              '';
-
               # The GUI dlopens its Wayland, X11 and GL libraries at run time.
               postFixup =
                 pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
@@ -236,12 +247,14 @@
                 license = pkgs.lib.licenses.mit;
                 mainProgram = "spotifast";
               };
-            };
+            }
+          );
 
         in
         {
           default = spotifast;
           inherit spotifast;
+          spotifast-deps = cargoArtifacts;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           spotifast-app = spotifast;
