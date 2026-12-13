@@ -37,13 +37,17 @@ pub fn paint_playing_bars(ui: &Ui, app: &App, rect: Rect, color: Color32) {
 
     let levels = mini_bars_levels(ui, app, animate);
     let center = rect.center();
-    let bar_w = 2.6;
-    let gap = 1.6;
+    let ppp = ui.ctx().pixels_per_point();
+    // Snap bar width, gap, and X origin to exact physical pixels so every bar
+    // renders at the exact same width without subpixel aliasing, while keeping
+    // vertical height continuous for smooth high-refresh-rate motion.
+    let bar_w = (2.5 * ppp).round().max(2.0) / ppp;
+    let gap = (2.0 * ppp).round().max(1.0) / ppp;
     let max_h = 13.0;
     let min_h = 3.0;
     let n = levels.len() as f32;
     let total_w = n * bar_w + (n - 1.0) * gap;
-    let start_x = center.x - total_w * 0.5;
+    let start_x = ((center.x - total_w * 0.5) * ppp).round() / ppp;
     // `255` clamps to half the bar width in epaint, giving full pill-rounded ends.
     let radius = CornerRadius::same(255);
     for (index, level) in levels.into_iter().enumerate() {
