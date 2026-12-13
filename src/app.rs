@@ -2186,24 +2186,18 @@ impl App {
 
     /// Windows process capture can observe audio without processing its output.
     pub fn visualizers_available(&self) -> bool {
-        !self.settings.soloist_enabled
-            || self.soloist_audio
-            || self.winamp.tap.has_recent_audio()
+        !self.settings.soloist_enabled || self.soloist_audio
     }
 
     pub fn visualizer_sounding(&self, now: Option<&NowPlaying>) -> bool {
         now.is_some_and(|now| {
             (now.playing || now.loading)
-                && (now.local
-                    || (self.targets_own_soloist()
-                        && (self.soloist_audio || self.winamp.tap.has_recent_audio())))
+                && (now.local || (self.soloist_audio && self.targets_own_soloist()))
         })
     }
 
     pub fn visualizer_lag(&self) -> usize {
-        if self.targets_own_soloist()
-            && (self.soloist_audio || self.winamp.tap.has_recent_audio())
-        {
+        if self.soloist_audio && self.targets_own_soloist() {
             0
         } else {
             crate::vis::LAG

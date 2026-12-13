@@ -2140,7 +2140,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
                                 pos2(rect.right() - 16.0, rect.center().y),
                                 Vec2::splat(16.0),
                             );
-                            super::widgets::paint_playing_bars(ui, app, icon_rect, palette.accent);
+                            super::widgets::paint_playing_bars(ui, icon_rect, palette.accent);
                         } else if pinned {
                             let icon_rect = Rect::from_center_size(
                                 pos2(rect.right() - 16.0, rect.center().y),

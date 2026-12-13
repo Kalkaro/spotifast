@@ -22,84 +22,29 @@ pub const CARD_ART: f32 = CARD_WIDTH - 24.0;
 pub const CARD_GAP: f32 = 14.0;
 pub const PAGE_PADDING: f32 = 24.0;
 
-/// Five rounded equalizer bars for the row or playlist currently playing.
-///
-/// Reads Spotifast's post-EQ, pre-volume audio tap and normalizes across five
-/// musical frequency bands so bar heights follow the actual music regardless of
-/// the app's volume slider. Falls back to a gentle wave when playing on a
-/// remote device without a local audio stream.
-pub fn paint_playing_bars(ui: &Ui, app: &App, rect: Rect, color: Color32) {
-    let animate =
-        ui.ctx().input(|input| input.focused) && !crate::motion::reduced(ui.ctx());
-    if animate {
-        ui.ctx().request_repaint();
-    }
-
-    let levels = mini_bars_levels(ui, app, animate);
+/// Spotify-style bouncing bars for the row that is playing right now.
+/// Five thin bars, capped to a small glyph so they stay track-number sized.
+pub fn paint_playing_bars(ui: &Ui, rect: Rect, color: Color32) {
+    let t = ui.input(|input| input.time) as f32;
+    ui.ctx().request_repaint();
     let center = rect.center();
-    let ppp = ui.ctx().pixels_per_point();
-    // Snap bar width, gap, and X origin to exact physical pixels so every bar
-    // renders at the exact same width without subpixel aliasing, while keeping
-    // vertical height continuous for smooth high-refresh-rate motion.
-    let bar_w = (2.5 * ppp).round().max(2.0) / ppp;
-    let gap = (2.0 * ppp).round().max(1.0) / ppp;
-    let max_h = 13.0;
-    let min_h = 3.0;
-    let n = levels.len() as f32;
+    let bar_w = 2.0;
+    let gap = 2.0;
+    let max_h = 12.0;
+    let min_h = 4.0;
+    let phases = [0.0_f32, 1.1, 2.3, 3.4, 4.6];
+    let n = phases.len() as f32;
     let total_w = n * bar_w + (n - 1.0) * gap;
-    let start_x = ((center.x - total_w * 0.5) * ppp).round() / ppp;
-    // `255` clamps to half the bar width in epaint, giving full pill-rounded ends.
-    let radius = CornerRadius::same(255);
-    for (index, level) in levels.into_iter().enumerate() {
-        let height = (min_h + (max_h - min_h) * level.clamp(0.0, 1.0)).max(min_h);
+    let start_x = (center.x - total_w * 0.5).round();
+    let radius = CornerRadius::same((bar_w * 0.5).round() as u8);
+    for (index, phase) in phases.iter().enumerate() {
+        let wave = ((t * 7.5 + *phase).sin() * 0.5 + 0.5).powf(0.85);
+        let height = (min_h + (max_h - min_h) * wave).round().max(min_h);
         let x = start_x + index as f32 * (bar_w + gap);
-        let y = center.y - height * 0.5;
+        let y = (center.y - height * 0.5).round();
         let bar = Rect::from_min_size(pos2(x, y), vec2(bar_w, height));
         ui.painter().rect_filled(bar, radius, color);
     }
-}
-
-struct MiniBarsCache {
-    last_pass: u64,
-    levels: [f32; crate::vis::MINI_BARS],
-    analyser: crate::vis::MiniBarsAnalyser,
-}
-
-fn mini_bars_levels(ui: &Ui, app: &App, animate: bool) -> [f32; crate::vis::MINI_BARS] {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<MiniBarsCache>> = OnceLock::new();
-
-    if !animate {
-        return [0.25, 0.55, 0.85, 0.60, 0.35];
-    }
-
-    let now_playing = app.now_playing();
-    if app.visualizer_sounding(now_playing.as_ref()) {
-        let pass = ui.ctx().cumulative_pass_nr();
-        let cache = CACHE.get_or_init(|| {
-            Mutex::new(MiniBarsCache {
-                last_pass: u64::MAX,
-                levels: [0.0; crate::vis::MINI_BARS],
-                analyser: crate::vis::MiniBarsAnalyser::default(),
-            })
-        });
-        let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.last_pass != pass {
-            let samples = app
-                .winamp
-                .tap
-                .window(crate::vis::FFT_SAMPLES, app.visualizer_lag());
-            guard.levels = guard.analyser.step(&samples, std::time::Instant::now());
-            guard.last_pass = pass;
-        }
-        return guard.levels;
-    }
-
-    // Remote Spotify Connect playback has no local audio stream: keep a gentle
-    // fallback pulse so the playing indicator still feels alive.
-    let t = ui.input(|input| input.time) as f32;
-    const PHASES: [f32; crate::vis::MINI_BARS] = [0.0, 1.1, 2.3, 3.4, 4.6];
-    PHASES.map(|phase| ((t * 6.5 + phase).sin() * 0.5 + 0.5).powf(0.85))
 }
 
 /// Draws an image (or a placeholder) in a square.
@@ -2294,7 +2239,7 @@ pub(crate) fn number_cell(
         };
         theme::paint_icon(ui, icon, cell, 14.0, palette.text);
     } else if look.playing {
-        paint_playing_bars(ui, app, cell, palette.accent);
+        paint_playing_bars(ui, cell, palette.accent);
     } else {
         let color = if look.is_current {
             palette.accent
@@ -2369,7 +2314,7 @@ pub(crate) fn cover_cell(
             theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
         } else if look.playing {
             scrim(110);
-            paint_playing_bars(ui, app, cover_rect, palette.accent);
+            paint_playing_bars(ui, cover_rect, palette.accent);
         }
     }
 }

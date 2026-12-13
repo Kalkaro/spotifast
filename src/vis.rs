@@ -7,8 +7,7 @@
 //! the spectrum and scope use mono samples.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use librespot_playback::audio_backend::{Sink, SinkResult};
@@ -50,21 +49,12 @@ const CHANNEL_SUM: f32 = 2.0;
 /// Winamp's own scale on every magnitude.
 const SPEC_SCALE: f32 = 0.5;
 
-fn tap_now_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = EPOCH.get_or_init(Instant::now);
-    Instant::now().duration_since(*epoch).as_millis() as u64 + 1
-}
-
 /// The last half second of sound, shared between the player's thread and
 /// the visualiser. The mono mix stays in this process for the skin's
 /// analyser; the stereo sound goes to a shared-memory ring for the MilkDrop
 /// child process, when one is running.
 pub struct AudioTap {
     samples: Mutex<VecDeque<f32>>,
-    /// Monotonic millisecond stamp of the most recent pushed samples (`0` when
-    /// empty or cleared), so UI visualizers can detect a live passive tap.
-    last_push_ms: AtomicU64,
     /// The ring the MilkDrop child reads, attached while its window is open.
     #[cfg(feature = "milkdrop")]
     shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
@@ -84,7 +74,6 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),
-            last_push_ms: AtomicU64::new(0),
             #[cfg(feature = "milkdrop")]
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
@@ -113,9 +102,6 @@ impl AudioTap {
     /// Adds scaled stereo samples to the mono analyser buffer and, when
     /// attached, MilkDrop's stereo shared-memory rings.
     pub fn push(&self, interleaved: &[f64], gain: f32) {
-        if !interleaved.is_empty() {
-            self.last_push_ms.store(tap_now_ms(), Ordering::Relaxed);
-        }
         let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
         record_mono(&mut samples, interleaved, gain);
         drop(samples);
@@ -139,9 +125,6 @@ impl AudioTap {
     /// which is better than the sound waiting for the picture.
     #[cfg(target_os = "linux")]
     pub fn try_push(&self, interleaved: &[f64], gain: f32) {
-        if !interleaved.is_empty() {
-            self.last_push_ms.store(tap_now_ms(), Ordering::Relaxed);
-        }
         if let Ok(mut samples) = self.samples.try_lock() {
             record_mono(&mut samples, interleaved, gain);
         }
@@ -160,17 +143,9 @@ impl AudioTap {
     /// `clear` for a realtime thread, when it can have the lock.
     #[cfg(target_os = "linux")]
     pub fn try_clear(&self) {
-        self.last_push_ms.store(0, Ordering::Relaxed);
         if let Ok(mut samples) = self.samples.try_lock() {
             samples.clear();
         }
-    }
-
-    /// Whether audio samples have been pushed into this tap within the last
-    /// half second.
-    pub fn has_recent_audio(&self) -> bool {
-        let last = self.last_push_ms.load(Ordering::Relaxed);
-        last != 0 && tap_now_ms().saturating_sub(last) <= 600
     }
 
     /// The `count` samples ending `lag` samples before the newest, with
@@ -191,7 +166,6 @@ impl AudioTap {
     }
 
     pub fn clear(&self) {
-        self.last_push_ms.store(0, Ordering::Relaxed);
         self.samples
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -718,98 +692,6 @@ impl WideAnalyser {
     }
 }
 
-/// Number of bars in the compact playing indicator.
-pub const MINI_BARS: usize = 5;
-
-/// Adaptive 5-band spectrum analyser for the compact playing-bars indicator.
-///
-/// Reads the pre-volume audio tap, groups Winamp's 75 log-spaced semitone bands
-/// into five balanced musical bands (bass to treble), normalizes dynamically
-/// via automatic gain control so quiet and loud tracks both animate across the
-/// full bar height regardless of app volume, and smooths continuously by
-/// elapsed frame time for any display refresh rate.
-pub struct MiniBarsAnalyser {
-    fft: Fft,
-    wave: [f32; FFT_SAMPLES],
-    spectrum: [f32; SPECTRUM_BINS],
-    levels: [f32; MINI_BARS],
-    agc_peak: f32,
-    last: Option<Instant>,
-}
-
-impl Default for MiniBarsAnalyser {
-    fn default() -> Self {
-        Self {
-            fft: Fft::new(FFT_SAMPLES),
-            wave: [0.0; FFT_SAMPLES],
-            spectrum: [0.0; SPECTRUM_BINS],
-            levels: [0.0; MINI_BARS],
-            agc_peak: 0.35,
-            last: None,
-        }
-    }
-}
-
-impl MiniBarsAnalyser {
-    const RANGES: [(usize, usize, f32); MINI_BARS] = [
-        (0, 12, 0.85),
-        (12, 24, 1.15),
-        (24, 36, 1.45),
-        (36, 48, 1.80),
-        (48, 68, 2.35),
-    ];
-    const NOISE_FLOOR: f32 = 0.12;
-    const SENSITIVITY: f32 = 1.65;
-
-    pub fn step(&mut self, samples: &[f32], now: Instant) -> [f32; MINI_BARS] {
-        let dt = self
-            .last
-            .map_or(0.016_667, |last| {
-                now.saturating_duration_since(last)
-                    .min(Duration::from_millis(50))
-                    .as_secs_f32()
-            });
-        self.last = Some(now);
-
-        self.wave.fill(0.0);
-        for (slot, sample) in self.wave.iter_mut().zip(samples) {
-            *slot = sample * CHANNEL_SUM;
-        }
-        self.fft.spectrum(&self.wave, &mut self.spectrum);
-        let columns = bands(&self.spectrum);
-
-        let mut raw = [0.0_f32; MINI_BARS];
-        for (band, &(start, end, weight)) in Self::RANGES.iter().enumerate() {
-            let slice = &columns[start..end];
-            let mean = slice.iter().sum::<f32>() / slice.len().max(1) as f32;
-            let peak = slice.iter().copied().fold(0.0_f32, f32::max);
-            raw[band] = (0.65 * peak + 0.35 * mean) * weight;
-        }
-
-        let frame_peak = raw.iter().copied().fold(0.0_f32, f32::max);
-        let frame_mean = raw.iter().sum::<f32>() / MINI_BARS as f32;
-        let agc_target = 0.55 * frame_peak + 0.45 * frame_mean;
-        let agc_rate = if agc_target > self.agc_peak { 4.5 } else { 1.2 };
-        let agc_alpha = 1.0 - (-dt * agc_rate).exp();
-        self.agc_peak += (agc_target - self.agc_peak) * agc_alpha;
-        let denom = self.agc_peak.max(Self::NOISE_FLOOR);
-
-        let attack = 1.0 - (-dt * 36.0).exp();
-        let release = 1.0 - (-dt * 11.0).exp();
-        for (level, energy) in self.levels.iter_mut().zip(raw) {
-            let normalized =
-                (((energy - 0.02).max(0.0) / denom) * Self::SENSITIVITY).clamp(0.0, 1.0);
-            let target = normalized.powf(0.58);
-            let alpha = if target > *level { attack } else { release };
-            *level += (target - *level) * alpha;
-            if *level < 0.005 {
-                *level = 0.0;
-            }
-        }
-        self.levels
-    }
-}
-
 /// The player bar's waveform: Winamp's scope, every seventh sample with
 /// nothing smoothed or lined up, so it trembles as Winamp's does, for
 /// `points` columns instead of seventy-five. Each value runs from -1 to 1
@@ -1217,44 +1099,5 @@ mod tests {
             assert!(analyser.peaks()[band] >= levels[band]);
         }
         assert!(analyser.peaks()[band] < top - 0.2);
-    }
-
-    #[test]
-    fn mini_bars_follow_frequency_and_normalize_quiet_and_loud_tones() {
-        let start = Instant::now();
-        let silence = vec![0.0; FFT_SAMPLES];
-        let mut silent = MiniBarsAnalyser::default();
-        let quiet_levels = silent.step(&silence, start);
-        assert_eq!(quiet_levels, [0.0; MINI_BARS]);
-
-        let low = sine(150.0, 0.5, FFT_SAMPLES);
-        let mut bass_analyser = MiniBarsAnalyser::default();
-        let mut bass = [0.0; MINI_BARS];
-        for i in 0..20 {
-            bass = bass_analyser.step(&low, start + STEP * i);
-        }
-        assert!(bass[0] > 0.6 && bass[0] > bass[4] + 0.3, "{bass:?}");
-
-        let high = sine(7000.0, 0.5, FFT_SAMPLES);
-        let mut treble_analyser = MiniBarsAnalyser::default();
-        let mut treble = [0.0; MINI_BARS];
-        for i in 0..20 {
-            treble = treble_analyser.step(&high, start + STEP * i);
-        }
-        assert!(treble[4] > 0.6 && treble[4] > treble[0] + 0.3, "{treble:?}");
-
-        // Adaptive gain control brings a quieter signal into the same active range.
-        let soft = sine(1000.0, 0.12, FFT_SAMPLES);
-        let loud = sine(1000.0, 0.85, FFT_SAMPLES);
-        let mut a_soft = MiniBarsAnalyser::default();
-        let mut a_loud = MiniBarsAnalyser::default();
-        let (mut l_soft, mut l_loud) = ([0.0; MINI_BARS], [0.0; MINI_BARS]);
-        for i in 0..40 {
-            l_soft = a_soft.step(&soft, start + STEP * i);
-            l_loud = a_loud.step(&loud, start + STEP * i);
-        }
-        let max_soft = l_soft.into_iter().fold(0.0_f32, f32::max);
-        let max_loud = l_loud.into_iter().fold(0.0_f32, f32::max);
-        assert!(max_soft > 0.6 && max_loud > 0.6, "soft={max_soft}, loud={max_loud}");
     }
 }
