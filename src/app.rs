@@ -2209,7 +2209,9 @@ impl App {
 
     /// Windows process capture can observe audio without processing its output.
     pub fn visualizers_available(&self) -> bool {
-        !self.settings.soloist_enabled || self.soloist_audio
+        !self.settings.soloist_enabled
+            || self.soloist_audio
+            || self.now_playing().is_some_and(|now| now.local)
     }
 
     pub fn visualizer_sounding(&self, now: Option<&NowPlaying>) -> bool {

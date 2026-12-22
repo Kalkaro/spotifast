@@ -67,7 +67,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // Its empty space is the visualizer's control, as Winamp's
             // visualizer was: a click moves to the next mode. The controls
             // drawn after it take their own clicks.
-            if app.settings.player_bar_vis_click && app.visualizers_available() {
+            if app.settings.player_bar_vis_click
+                && (app.visualizers_available()
+                    || app.settings.player_bar_vis != crate::settings::PlayerBarVis::Off)
+            {
                 let empty = ui.interact(
                     behind,
                     ui.scope_id().with("player-bar-visualizer"),
@@ -78,10 +81,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // space itself is hovered, not the controls over it.
                 theme::keep_arrow_cursor(&empty);
                 let empty = if empty.hovered() {
-                    empty.on_hover_text_at_pointer(gettext(
-                        app.locale,
-                        "Click to change the visualizer",
-                    ))
+                    let hint = gettext(app.locale, "Click to change the visualizer");
+                    let tip = if app.settings.player_bar_vis == crate::settings::PlayerBarVis::Off {
+                        hint.into_owned()
+                    } else {
+                        format!("{} · {hint}", app.settings.player_bar_vis.label())
+                    };
+                    empty.on_hover_text_at_pointer(tip)
                 } else {
                     empty
                 };
@@ -133,14 +139,19 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
     let mode = app.settings.player_bar_vis;
     let sounding = app.visualizer_sounding(now);
     let dark = ui.visuals().dark_mode;
-    let colours = vis_colours(app.now_playing_palette(), app.palette.accent, dark);
-    // Over a light bar the same colour paints more strongly, or white
-    // would wash it out.
-    let strength = if dark { 1.0 } else { LIGHT_STRENGTH };
+    let colours = vis_colours(
+        app.now_playing_palette(),
+        app.palette.accent,
+        app.palette.text,
+        dark,
+    );
+    // Keep the visualizer subtle behind the controls on dark themes, and a
+    // little stronger over light bars so white doesn't wash it out.
+    let strength = if dark { 0.68 } else { LIGHT_STRENGTH * 0.72 };
     let painter = ui.painter().with_clip_rect(rect);
     match mode {
         PlayerBarVis::Off => false,
-        PlayerBarVis::Spectrum => {
+        PlayerBarVis::Spectrum | PlayerBarVis::Matrix | PlayerBarVis::Prism => {
             if !sounding && app.player_bar_analyser.settled() {
                 return false;
             }
@@ -155,7 +166,19 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
                 .player_bar_analyser
                 .step(&samples, std::time::Instant::now());
             let peaks = app.player_bar_analyser.peaks();
-            spectrum(&painter, rect, &levels, &peaks, &colours, strength);
+            match mode {
+                PlayerBarVis::Spectrum => {
+                    spectrum(&painter, rect, &levels, &peaks, &colours, strength);
+                }
+                PlayerBarVis::Matrix => {
+                    matrix(&painter, rect, &levels, &peaks, &colours, strength);
+                }
+                PlayerBarVis::Prism => {
+                    let time = ui.input(|i| i.time) as f32;
+                    prism(&painter, rect, &levels, &peaks, &colours, strength, time);
+                }
+                _ => {}
+            }
             sounding || !app.player_bar_analyser.settled()
         }
         PlayerBarVis::Waveform => {
@@ -190,7 +213,12 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
 /// brightness, so the words the bars pass behind always stand out: no lighter
 /// than [`DARK_CEILING`] under the dark theme's white text, no darker than
 /// [`LIGHT_FLOOR`] under the light theme's dark text.
-fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Color32> {
+fn vis_colours(
+    art: Option<&[[u8; 3]]>,
+    accent: Color32,
+    icon: Color32,
+    dark: bool,
+) -> Vec<Color32> {
     use crate::images::has_hue;
     use egui::ecolor::Hsva;
     let keep = |mut colour: Hsva, vivid: bool| {
@@ -207,10 +235,10 @@ fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Colo
         };
         return colours(true).chain(colours(false)).collect();
     }
-    let low = Hsva::from(accent);
-    let mut high = low;
-    high.h = (high.h + 1.0 / 6.0).fract();
-    vec![keep(low, true), keep(high, true)]
+    vec![
+        within_brightness(accent, dark),
+        within_brightness(icon, dark),
+    ]
 }
 
 /// The colour `at` the given fraction of the way along `colours`, from the
@@ -328,11 +356,12 @@ fn spectrum(
         let cap = peak * reach;
         if cap >= 2.0 {
             let y = rect.bottom() - cap - PEAK_GAP;
+            let cap_alpha = PEAK_ALPHA * strength.min(1.0);
             shaded(
                 &mut mesh,
                 Rect::from_min_max(pos2(left, y - PEAK_HEIGHT), pos2(left + width, y)),
-                colour.gamma_multiply(PEAK_ALPHA),
-                colour.gamma_multiply(PEAK_ALPHA),
+                colour.gamma_multiply(cap_alpha),
+                colour.gamma_multiply(cap_alpha),
             );
         }
     }
@@ -387,10 +416,237 @@ fn waveform(
             start = end;
         }
     };
-    stroke(-0.6, 1.0, WAVE_ECHO_ALPHA);
+    let stroke_scale = strength.min(1.0);
+    stroke(-0.6, 1.0, WAVE_ECHO_ALPHA * stroke_scale);
     for (width, alpha) in WAVE_LAYERS {
-        stroke(1.0, width, alpha);
+        stroke(1.0, width, alpha * stroke_scale);
     }
+}
+
+/// Hardware OLED dot-matrix LED equalizer: crisp rounded cells with faint
+/// unlit display pockets, soft cell bloom, and luminous floating peak LEDs.
+fn matrix(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32],
+    peaks: &[f32],
+    colours: &[Color32],
+    strength: f32,
+) {
+    if levels.is_empty() {
+        return;
+    }
+    const ROWS: usize = 9;
+    let cell_gap = 2.5;
+    let pad_y = 6.0;
+    let avail_h = (rect.height() - pad_y * 2.0).max(16.0);
+    let cell_h = ((avail_h - cell_gap * (ROWS - 1) as f32) / ROWS as f32).max(2.0);
+    let cell_w = (cell_h * 1.45).clamp(6.0, 14.0);
+    let pitch_x = cell_w + cell_gap;
+    let cols = ((rect.width() - 12.0) / pitch_x).floor().max(8.0) as usize;
+    let total_w = cols as f32 * pitch_x - cell_gap;
+    let start_x = rect.center().x - total_w * 0.5;
+    let usable_bands = (levels.len() * 4 / 5).max(1);
+
+    let mut bg_mesh = egui::Mesh::default();
+    let mut fg_mesh = egui::Mesh::default();
+
+    let add_quad = |mesh: &mut egui::Mesh, r: Rect, col: Color32| {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(r.left_top(), col);
+        mesh.colored_vertex(r.right_top(), col);
+        mesh.colored_vertex(r.right_bottom(), col);
+        mesh.colored_vertex(r.left_bottom(), col);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    };
+
+    for col in 0..cols {
+        let frac = col as f32 / (cols - 1).max(1) as f32;
+        let band_f = frac.powf(1.15) * (usable_bands - 1) as f32;
+        let b0 = band_f as usize;
+        let b1 = (b0 + 1).min(usable_bands - 1);
+        let bf = band_f.fract();
+        let level = (levels[b0] * (1.0 - bf) + levels[b1] * bf).clamp(0.0, 1.0);
+        let peak = (peaks[b0] * (1.0 - bf) + peaks[b1] * bf).clamp(0.0, 1.0);
+
+        let lit_exact = level * ROWS as f32;
+        let peak_row = ((peak * ROWS as f32).floor() as usize).min(ROWS - 1);
+        let x0 = start_x + col as f32 * pitch_x;
+        let col_colour = swept(colours, frac);
+
+        for row in 0..ROWS {
+            let y1 = rect.bottom() - pad_y - row as f32 * (cell_h + cell_gap);
+            let cell = Rect::from_min_max(pos2(x0, y1 - cell_h), pos2(x0 + cell_w, y1));
+            let row_frac = row as f32 / (ROWS - 1).max(1) as f32;
+
+            // Faint etched unlit LED pocket.
+            add_quad(&mut bg_mesh, cell, col_colour.gamma_multiply(0.045 * strength));
+
+            let fill = (lit_exact - row as f32).clamp(0.0, 1.0);
+            if fill > 0.02 {
+                // Soft outer LED halo.
+                let halo_a = (0.10 + 0.08 * row_frac) * fill * strength;
+                add_quad(
+                    &mut fg_mesh,
+                    cell.expand(1.5),
+                    col_colour.gamma_multiply(halo_a),
+                );
+                // Crisp LED body, hotter toward the top rows.
+                let body_a = (0.28 + 0.34 * row_frac) * fill * strength.min(1.2);
+                add_quad(&mut fg_mesh, cell, col_colour.gamma_multiply(body_a));
+                // Inner bright filament strip.
+                let inner = cell.shrink2(vec2(cell_w * 0.22, cell_h * 0.28));
+                add_quad(
+                    &mut fg_mesh,
+                    inner,
+                    col_colour
+                        .lerp_to_gamma(Color32::WHITE, 0.35 * row_frac)
+                        .gamma_multiply((0.35 + 0.40 * row_frac) * fill * strength.min(1.0)),
+                );
+            } else if peak > 0.05 && row == peak_row {
+                add_quad(
+                    &mut fg_mesh,
+                    cell.expand(1.2),
+                    col_colour.gamma_multiply(0.18 * strength),
+                );
+                add_quad(
+                    &mut fg_mesh,
+                    cell,
+                    col_colour
+                        .lerp_to_gamma(Color32::WHITE, 0.45)
+                        .gamma_multiply(0.75 * strength.min(1.0)),
+                );
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(bg_mesh));
+    painter.add(egui::Shape::mesh(fg_mesh));
+}
+
+/// Three-layer crystalline faceted prism terrain with directional shading and
+/// razor-sharp luminous glass edges.
+fn prism(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32],
+    peaks: &[f32],
+    colours: &[Color32],
+    strength: f32,
+    time: f32,
+) {
+    if levels.is_empty() {
+        return;
+    }
+    let usable = (levels.len() * 3 / 4).max(1);
+    let draw_layer = |src: &[f32],
+                      facets: usize,
+                      height_scale: f32,
+                      hue_shift: f32,
+                      base_alpha: f32,
+                      edge_alpha: f32,
+                      phase: f32| {
+        let mut pts = Vec::with_capacity(facets + 1);
+        for i in 0..=facets {
+            let t = i as f32 / facets as f32;
+            // Subtle breathing drift on horizontal vertex placement (interior only).
+            let jitter = if i == 0 || i == facets {
+                0.0
+            } else {
+                ((i as f32 * 2.1 + time * 0.9 + phase).sin()) * (0.22 / facets as f32)
+            };
+            let x = rect.left() + (t + jitter).clamp(0.0, 1.0) * rect.width();
+            // Mirror gently from center so mountains frame the player bar evenly.
+            let dist = ((t - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            let b_idx = ((dist.powf(1.2) * (usable - 1) as f32) as usize).min(usable - 1);
+            let h = src[b_idx].clamp(0.0, 1.0) * rect.height() * height_scale;
+            pts.push(pos2(x, rect.bottom() - h));
+        }
+
+        let mut mesh = egui::Mesh::default();
+        for i in 0..facets {
+            let p0 = pts[i];
+            let p1 = pts[i + 1];
+            let b0 = pos2(p0.x, rect.bottom());
+            let b1 = pos2(p1.x, rect.bottom());
+            // Split each column into two diagonally shaded crystal facets!
+            let mid = pos2(
+                (p0.x + p1.x) * 0.5,
+                rect.bottom() - ((rect.bottom() - p0.y).max(rect.bottom() - p1.y)) * 0.45,
+            );
+            let frac = ((i as f32 / facets as f32) + hue_shift).fract();
+            let col = swept(colours, frac);
+            // Directional slope lighting: upward-facing left slopes catch more light.
+            let slope = (p0.y - p1.y).clamp(-30.0, 30.0) / 30.0;
+            let lit = (1.0 + slope * 0.45).clamp(0.55, 1.45);
+            let c_top_a = col
+                .lerp_to_gamma(Color32::WHITE, (slope.max(0.0)) * 0.25)
+                .gamma_multiply(base_alpha * lit * strength);
+            let c_top_b = col.gamma_multiply(base_alpha * (1.25 - lit * 0.3) * strength);
+            let c_mid = col.gamma_multiply(base_alpha * 0.72 * strength);
+            let c_bot = col.gamma_multiply(base_alpha * 0.16 * strength);
+
+            let tri = |mesh: &mut egui::Mesh,
+                       a: egui::Pos2,
+                       ca: Color32,
+                       b: egui::Pos2,
+                       cb: Color32,
+                       c: egui::Pos2,
+                       cc: Color32| {
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(a, ca);
+                mesh.colored_vertex(b, cb);
+                mesh.colored_vertex(c, cc);
+                mesh.add_triangle(base, base + 1, base + 2);
+            };
+            // Left upper facet, right upper facet, lower left & right base facets.
+            tri(&mut mesh, p0, c_top_a, p1, c_top_b, mid, c_mid);
+            tri(&mut mesh, p0, c_top_a.gamma_multiply(0.75), mid, c_mid, b0, c_bot);
+            tri(&mut mesh, mid, c_mid.gamma_multiply(0.85), p1, c_top_b.gamma_multiply(0.75), b1, c_bot);
+            tri(&mut mesh, b0, c_bot, mid, c_mid.gamma_multiply(0.6), b1, c_bot);
+
+            // Diagonal facet seam shimmer.
+            let edge_scale = strength.min(1.0);
+            if (rect.bottom() - p0.y).max(rect.bottom() - p1.y) > 8.0 {
+                painter.line_segment(
+                    [p0, mid],
+                    egui::Stroke::new(0.8, col.gamma_multiply(edge_alpha * 0.45 * edge_scale)),
+                );
+                painter.line_segment(
+                    [p1, mid],
+                    egui::Stroke::new(0.8, col.gamma_multiply(edge_alpha * 0.35 * edge_scale)),
+                );
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+
+        // Crystalline ridge highlight.
+        let edge_scale = strength.min(1.0);
+        for i in 0..facets {
+            let frac = ((i as f32 / facets as f32) + hue_shift).fract();
+            let col = swept(colours, frac);
+            painter.line_segment(
+                [pts[i], pts[i + 1]],
+                egui::Stroke::new(
+                    3.2,
+                    col.gamma_multiply(edge_alpha * 0.28 * strength),
+                ),
+            );
+            painter.line_segment(
+                [pts[i], pts[i + 1]],
+                egui::Stroke::new(
+                    1.2,
+                    col.lerp_to_gamma(Color32::WHITE, 0.3)
+                        .gamma_multiply(edge_alpha * edge_scale),
+                ),
+            );
+        }
+    };
+
+    // Back peak silhouette -> mid harmonic crystal -> front bright shards.
+    draw_layer(peaks, 16, 0.90, 0.35, 0.14, 0.30, 0.0);
+    draw_layer(levels, 22, 0.78, 0.15, 0.22, 0.48, 2.1);
+    draw_layer(levels, 30, 0.62, 0.0, 0.28, 0.72, 4.3);
 }
 
 /// Ease the final fill's RGB. Untinted custom panels keep their alpha while
@@ -1659,13 +1915,13 @@ mod player_bar_tint_tests {
         ] {
             let art = [[base.r(), base.g(), base.b()]];
             for (art, accent) in [(Some(&art[..]), Color32::RED), (None, base)] {
-                for colour in vis_colours(art, accent, true) {
+                for colour in vis_colours(art, accent, Color32::WHITE, true) {
                     assert!(
                         luminance(colour) <= DARK_CEILING + 0.01,
                         "{base:?} on dark: {colour:?}"
                     );
                 }
-                for colour in vis_colours(art, accent, false) {
+                for colour in vis_colours(art, accent, Color32::BLACK, false) {
                     assert!(
                         (LIGHT_FLOOR - 0.01..=LIGHT_CEILING + 0.01).contains(&luminance(colour)),
                         "{base:?} on light: {colour:?}"
@@ -1674,7 +1930,7 @@ mod player_bar_tint_tests {
             }
         }
         // A yellow cover stays yellow, only deeper.
-        let low = vis_colours(Some(&[[255, 240, 80]]), Color32::RED, true)[0];
+        let low = vis_colours(Some(&[[255, 240, 80]]), Color32::RED, Color32::WHITE, true)[0];
         assert!(low.r() > low.b() && low.g() > low.b(), "{low:?}");
     }
 
@@ -1684,7 +1940,7 @@ mod player_bar_tint_tests {
     #[test]
     fn visualizer_sweeps_across_the_covers_colours() {
         let art = [[200, 40, 40], [40, 200, 60], [40, 40, 200]];
-        let colours = vis_colours(Some(&art), Color32::WHITE, true);
+        let colours = vis_colours(Some(&art), Color32::WHITE, Color32::WHITE, true);
         assert_eq!(colours.len(), 3);
         let [red, green, blue] = [colours[0], colours[1], colours[2]];
         assert!(red.r() > red.g() && red.r() > red.b(), "{red:?}");
@@ -1697,12 +1953,13 @@ mod player_bar_tint_tests {
 
         let spread = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
         for cover in [[150, 140, 140], [40, 20, 8]] {
-            let grey = vis_colours(Some(&[cover]), Color32::RED, true)[0];
+            let grey = vis_colours(Some(&[cover]), Color32::RED, Color32::WHITE, true)[0];
             assert!(spread(grey) < 4, "{cover:?} stays grey: {grey:?}");
         }
         // A grey accent gives the bass to the cover's hue.
         let colours = vis_colours(
             Some(&[[150, 140, 140], [200, 40, 40]]),
+            Color32::WHITE,
             Color32::WHITE,
             true,
         );
@@ -1710,7 +1967,7 @@ mod player_bar_tint_tests {
         assert!(spread(colours[1]) < 24, "{colours:?}");
 
         let accent = Color32::from_rgb(30, 215, 96);
-        assert_eq!(vis_colours(None, accent, true).len(), 2);
+        assert_eq!(vis_colours(None, accent, Color32::WHITE, true).len(), 2);
     }
 
     /// A window too narrow for it loses the button, not the volume.

@@ -1322,9 +1322,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         pair_row(fastframe_theme::Base::Light),
         pair_row(fastframe_theme::Base::Dark),
     ];
-    for index in [8, 9, 10] {
-        appearance_rows[index].available &= visualizers;
-    }
+    let vis_controls =
+        visualizers || app.settings.player_bar_vis != crate::settings::PlayerBarVis::Off;
+    appearance_rows[8].available &= vis_controls;
+    appearance_rows[9].available &= vis_controls;
+    appearance_rows[10].available &= visualizers;
     if section_matches(&needle, &appearance, &appearance_rows) {
         any_visible = true;
         section(ui, &palette, &appearance, |ui| {
@@ -1467,6 +1469,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     (PlayerBarVis::Off, gettext(locale, "Off")),
                     (PlayerBarVis::Spectrum, gettext(locale, "Spectrum")),
                     (PlayerBarVis::Waveform, gettext(locale, "Waveform")),
+                    (PlayerBarVis::Matrix, gettext(locale, "Matrix")),
+                    (PlayerBarVis::Prism, gettext(locale, "Prism")),
                 ];
                 let choice_gap = 6.0;
                 let choices_width = choices
@@ -1498,7 +1502,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             }
                         };
                         if ui.available_width() >= choices_width {
-                            // Laid right to left, so the last choice goes first.
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = choice_gap;
                                 for (mode, label) in choices.iter().rev() {
@@ -1508,8 +1511,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         } else {
                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                                 ui.spacing_mut().item_spacing.y = choice_gap;
-                                for (mode, label) in &choices {
-                                    choose(ui, *mode, label);
+                                for row in [&choices[..3], &choices[3..]] {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = choice_gap;
+                                        for (mode, label) in row.iter().rev() {
+                                            choose(ui, *mode, label);
+                                        }
+                                    });
                                 }
                             });
                         }

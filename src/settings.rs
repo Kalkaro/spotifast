@@ -83,20 +83,34 @@ pub struct HomeSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayerBarVis {
-    #[default]
-    Off,
     Spectrum,
     Waveform,
+    Matrix,
+    Prism,
+    #[default]
+    #[serde(other)]
+    Off,
 }
 
 impl PlayerBarVis {
-    /// The mode a click on the player bar moves to: spectrum, waveform,
-    /// then off, as Winamp's visualizer cycles.
+    /// The mode a click on the player bar moves to.
     pub fn next(self) -> Self {
         match self {
             Self::Off => Self::Spectrum,
             Self::Spectrum => Self::Waveform,
-            Self::Waveform => Self::Off,
+            Self::Waveform => Self::Matrix,
+            Self::Matrix => Self::Prism,
+            Self::Prism => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Spectrum => "Spectrum",
+            Self::Waveform => "Waveform",
+            Self::Matrix => "Matrix",
+            Self::Prism => "Prism",
         }
     }
 }
@@ -1541,7 +1555,12 @@ mod tests {
         let json = serde_json::to_string(&disabled).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert!(!restored.player_bar_vis_click);
-        for mode in [PlayerBarVis::Spectrum, PlayerBarVis::Waveform] {
+        for mode in [
+            PlayerBarVis::Spectrum,
+            PlayerBarVis::Waveform,
+            PlayerBarVis::Matrix,
+            PlayerBarVis::Prism,
+        ] {
             let settings = Settings {
                 player_bar_vis: mode,
                 ..Settings::default()
@@ -1554,7 +1573,9 @@ mod tests {
         assert_eq!(spectrum.player_bar_vis, PlayerBarVis::Spectrum);
         assert_eq!(PlayerBarVis::Off.next(), PlayerBarVis::Spectrum);
         assert_eq!(PlayerBarVis::Spectrum.next(), PlayerBarVis::Waveform);
-        assert_eq!(PlayerBarVis::Waveform.next(), PlayerBarVis::Off);
+        assert_eq!(PlayerBarVis::Waveform.next(), PlayerBarVis::Matrix);
+        assert_eq!(PlayerBarVis::Matrix.next(), PlayerBarVis::Prism);
+        assert_eq!(PlayerBarVis::Prism.next(), PlayerBarVis::Off);
     }
 
     #[test]
