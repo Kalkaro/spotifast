@@ -92,11 +92,13 @@
                 libxcursor
                 libxi
                 libxrandr
-                # Soloist, started as a child, dlopens libpulse when it plays.
+                # Soloist dlopens libpipewire (native) or libpulse.
+                pipewire
                 libpulseaudio
               ]
             )
           );
+          PIPEWIRE_CONFIG_DIR = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.pipewire}/share/pipewire";
         };
       });
 
@@ -117,7 +119,8 @@
               libxcursor
               libxi
               libxrandr
-              # Soloist, started as a child, dlopens libpulse when it plays.
+              # Soloist dlopens libpipewire (native) or libpulse.
+              pipewire
               libpulseaudio
             ]
           );
@@ -210,7 +213,8 @@
               postFixup =
                 pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                   wrapProgram $out/bin/spotifast \
-                    --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
+                    --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs} \
+                    --set-default PIPEWIRE_CONFIG_DIR ${pkgs.pipewire}/share/pipewire
                 ''
                 + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
                   rcodesign sign "$out/Applications/Spotifast.app"
