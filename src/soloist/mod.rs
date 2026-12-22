@@ -872,6 +872,14 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                             }
                         }
                         idle = !active || player_idle;
+                        if logged_in && matches!(kind, "track_changed" | "position_sync") {
+                            reconnected |= protocol::send_reconnecting(
+                                &mut socket,
+                                port,
+                                json!({"command":"get_state"}),
+                            )
+                            .await?;
+                        }
                         if matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
                             pending_queue |= matches!(kind, "queue_changed" | "track_changed" | "options_changed");
                             if changed.elapsed() >= Duration::from_millis(400) {

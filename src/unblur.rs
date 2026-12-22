@@ -139,6 +139,7 @@ struct PlaybackState {
     uri: Option<String>,
     seek_target_ms: u32,
     updated_at: Option<Instant>,
+    track_changed_at: Option<Instant>,
     playing: bool,
     seek_seq: u64,
 }
@@ -150,6 +151,7 @@ pub struct SoloistSnapshot {
     pub position_ms: u32,
     pub seek_seq: u64,
     pub store_gen: u64,
+    pub track_changed_at: Option<Instant>,
 }
 
 /// Shared state connecting the UI, background fetcher, and audio sinks.
@@ -374,6 +376,22 @@ impl UnblurStore {
                 playback.uri = None;
                 playback.seek_target_ms = 0;
                 playback.updated_at = None;
+                playback.track_changed_at = Some(now);
+                playback.seek_seq = playback.seek_seq.wrapping_add(1);
+            }
+            return;
+        }
+        // `track_changed` arrives without `item.uri`; drop the previous track's
+        // WAV immediately while `get_state` fetches the new URI (~2 ms).
+        if kind == "track_changed"
+            && message["item"]["uri"].as_str().is_none()
+            && message["track"]["uri"].as_str().is_none()
+        {
+            playback.track_changed_at = Some(now);
+            if playback.uri.take().is_some() {
+                playback.seek_target_ms = 0;
+                playback.updated_at = None;
+                playback.playing = false;
                 playback.seek_seq = playback.seek_seq.wrapping_add(1);
             }
             return;
@@ -418,6 +436,13 @@ impl UnblurStore {
         if let Some(uri) = item_uri
             && track_changed
         {
+            if playback.uri.is_some()
+                || playback
+                    .track_changed_at
+                    .is_none_or(|at| now.duration_since(at) > Duration::from_secs(2))
+            {
+                playback.track_changed_at = Some(now);
+            }
             playback.uri = Some(uri.to_string());
             playback.seek_target_ms = heard_ms.unwrap_or(0);
             playback.updated_at = Some(now);
@@ -440,8 +465,8 @@ impl UnblurStore {
             let est = current_position_ms(&playback, now);
             let drift = est.abs_diff(heard);
             // Only jump on explicit `position_sync` seeks or genuine scrub
-            // jumps (> 1.2s), never on small startup/buffering jitter.
-            let should_seek = (kind == "position_sync" && drift > 350) || drift > 1200;
+            // jumps (> 1.5s), never on startup/buffering jitter.
+            let should_seek = (kind == "position_sync" && drift > 500) || drift > 1500;
             if should_seek {
                 playback.seek_target_ms = heard;
                 playback.updated_at = Some(now);
@@ -455,6 +480,13 @@ impl UnblurStore {
         let mut playback = lock(&self.soloist_playback);
         let now = Instant::now();
         if playback.uri.as_deref() != Some(uri) {
+            if playback.uri.is_some()
+                || playback
+                    .track_changed_at
+                    .is_none_or(|at| now.duration_since(at) > Duration::from_secs(2))
+            {
+                playback.track_changed_at = Some(now);
+            }
             playback.uri = Some(uri.to_string());
             playback.seek_target_ms = progress_ms;
             playback.updated_at = Some(now);
@@ -485,6 +517,7 @@ impl UnblurStore {
             position_ms: current_position_ms(&playback, Instant::now()),
             seek_seq: playback.seek_seq,
             store_gen: state.generation,
+            track_changed_at: playback.track_changed_at,
         }
     }
 
@@ -1164,6 +1197,34 @@ impl WavReader {
         }
         mono
     }
+}
+
+/// Aligns a live mono audio slice (`orig_mono`, at 44.1 kHz) against an
+/// in-memory 44.1 kHz stereo `i16` WAV buffer around `around_end_frame`.
+/// Returns `(aligned_end_frame, correlation, gain)`.
+pub(crate) fn align_waveform_i16(
+    orig_mono: &[f32],
+    wav_stereo: &[i16],
+    around_end_frame: usize,
+) -> Option<(usize, f64, f64)> {
+    let total_frames = wav_stereo.len() / 2;
+    let win = orig_mono.len();
+    if win < 64 * 16 || total_frames <= win {
+        return None;
+    }
+    let search_start = around_end_frame.saturating_sub(win + ALIGN_SEARCH_FRAMES);
+    let search_end = (around_end_frame + ALIGN_SEARCH_FRAMES).min(total_frames);
+    if search_end <= search_start + win {
+        return None;
+    }
+    let mut wav_mono = Vec::with_capacity(search_end - search_start);
+    for f in search_start..search_end {
+        let l = f32::from(wav_stereo[f * 2]) / 32768.0;
+        let r = f32::from(wav_stereo[f * 2 + 1]) / 32768.0;
+        wav_mono.push((l + r) * 0.5);
+    }
+    let (best_start, r, gain) = align_waveform(orig_mono, &wav_mono)?;
+    Some((search_start + best_start + win, r, gain))
 }
 
 /// Finds the exact sample start index inside `wav_mono` that best matches

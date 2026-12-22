@@ -1177,6 +1177,10 @@ mod pipewire {
         }
     }
 
+    /// Fixed-size ring storing ~300 ms of live mono Soloist audio before unblur
+    /// substitution so mid-track swaps can align to the exact waveform sample.
+    const RECENT_SOLOIST_CAPACITY: usize = 16_384;
+
     struct SoloistUnblur {
         pcm: Arc<Vec<i16>>,
         pos: f64,
@@ -1191,6 +1195,19 @@ mod pipewire {
     struct Chain {
         eq: crate::eq::Processor,
         unblur: Option<SoloistUnblur>,
+        /// Remaining output frames to mute Soloist's original stream after
+        /// switching away from an unblurred track so Soloist's flushing driver
+        /// buffer (~100 ms) + `samples` queue (~60 ms) never replay the old track.
+        unblur_mute_frames: usize,
+        /// Linear fade-in counter after `unblur_mute_frames` ends.
+        unblur_orig_fade_in: usize,
+        /// Last stereo frame emitted by `unblur`, decayed smoothly to zero on
+        /// switch-off so stopping unblur never clicks.
+        unblur_tail: [f64; 2],
+        unblur_tail_frames: usize,
+        recent_orig: Vec<f32>,
+        recent_write: usize,
+        recent_len: usize,
         input_rate: u32,
         output_rate: u32,
         input_resampler: Option<crate::resample::Resampler>,
@@ -1248,6 +1265,13 @@ mod pipewire {
             Self {
                 eq,
                 unblur: None,
+                unblur_mute_frames: 0,
+                unblur_orig_fade_in: usize::MAX,
+                unblur_tail: [0.0; 2],
+                unblur_tail_frames: 0,
+                recent_orig: vec![0.0; RECENT_SOLOIST_CAPACITY],
+                recent_write: 0,
+                recent_len: 0,
                 input_rate,
                 output_rate,
                 input_resampler: resampler(input_rate, output_rate),
@@ -1416,6 +1440,12 @@ mod pipewire {
         /// Forgets the signal.
         fn reset(&mut self) {
             self.samples.clear();
+            self.unblur_mute_frames = 0;
+            self.unblur_orig_fade_in = usize::MAX;
+            self.unblur_tail = [0.0; 2];
+            self.unblur_tail_frames = 0;
+            self.recent_write = 0;
+            self.recent_len = 0;
             self.eq.reset();
             self.tap.try_clear();
             self.gain = 0.0;
@@ -1509,6 +1539,11 @@ mod pipewire {
                 for at in (0..count).step_by(2) {
                     let frame = self.next_frame();
                     self.block[at..at + 2].copy_from_slice(&frame);
+                    self.recent_orig[self.recent_write] = ((frame[0] + frame[1]) * 0.5) as f32;
+                    self.recent_write = (self.recent_write + 1) % RECENT_SOLOIST_CAPACITY;
+                    if self.recent_len < RECENT_SOLOIST_CAPACITY {
+                        self.recent_len += 1;
+                    }
                 }
                 if let Some(unblur) = &mut self.unblur {
                     let step = f64::from(librespot_playback::SAMPLE_RATE)
@@ -1539,7 +1574,31 @@ mod pipewire {
                             self.block[at] = repl[0];
                             self.block[at + 1] = repl[1];
                         }
+                        self.unblur_tail = [self.block[at], self.block[at + 1]];
                         unblur.pos += step;
+                    }
+                } else {
+                    let fade_total = (self.output_rate as usize / 200).max(1);
+                    if self.unblur_mute_frames > 0 || self.unblur_orig_fade_in < fade_total {
+                        for at in (0..count).step_by(2) {
+                            if self.unblur_mute_frames > 0 {
+                                self.unblur_mute_frames -= 1;
+                                if self.unblur_tail_frames > 0 {
+                                    let t = self.unblur_tail_frames as f64 / fade_total as f64;
+                                    self.block[at] = self.unblur_tail[0] * t;
+                                    self.block[at + 1] = self.unblur_tail[1] * t;
+                                    self.unblur_tail_frames -= 1;
+                                } else {
+                                    self.block[at] = 0.0;
+                                    self.block[at + 1] = 0.0;
+                                }
+                            } else if self.unblur_orig_fade_in < fade_total {
+                                let t = self.unblur_orig_fade_in as f64 / fade_total as f64;
+                                self.block[at] *= t;
+                                self.block[at + 1] *= t;
+                                self.unblur_orig_fade_in += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1672,37 +1731,148 @@ mod pipewire {
             if seen.0 == snap.uri && seen.1 == snap.seek_seq && seen.2 == snap.store_gen {
                 return;
             }
-            let reload = seen.0 != snap.uri || seen.2 != snap.store_gen;
+            let track_switched = seen.0 != snap.uri;
+            let reload = track_switched || seen.2 != snap.store_gen;
             *seen = (snap.uri.clone(), snap.seek_seq, snap.store_gen);
             drop(seen);
 
-            let base_pos =
-                f64::from(snap.position_ms) * f64::from(librespot_playback::SAMPLE_RATE) / 1000.0;
             if reload {
-                let mut replacement = snap
+                let loaded = snap
                     .uri
                     .as_deref()
-                    .and_then(|uri| store.load_pcm(uri))
-                    .map(|(pcm, scale, offset_frames)| {
-                        let pos = (base_pos + offset_frames as f64).max(0.0);
-                        log::info!(
-                            "unblur(soloist): substituting {} at {} ms (offset {} frames, scale {:.3})",
-                            snap.uri.as_deref().unwrap_or(""),
-                            snap.position_ms,
-                            offset_frames,
-                            scale
-                        );
-                        SoloistUnblur {
-                            pcm,
-                            pos,
-                            scale,
-                            offset_frames,
-                            fade_in: 0,
+                    .and_then(|uri| store.load_pcm(uri));
+                // Re-read playback position AFTER the disk read so the load time
+                // never shifts the start position backwards.
+                let fresh_snap = store.soloist_snapshot();
+                if fresh_snap.uri != snap.uri {
+                    return;
+                }
+                let mut replacement = loaded.map(|(pcm, mut scale, offset_frames)| {
+                    let base_pos = f64::from(fresh_snap.position_ms)
+                        * f64::from(librespot_playback::SAMPLE_RATE)
+                        / 1000.0;
+                    let mut pos = (base_pos + offset_frames as f64).max(0.0);
+                    let mut fade_in = 0usize;
+
+                    // When starting right at the beginning of a track (< 120 ms),
+                    // start cleanly at frame 0 (plus learned offset) with no fade dip.
+                    if fresh_snap.position_ms < 120 {
+                        pos = offset_frames.max(0) as f64;
+                        fade_in = usize::MAX;
+                    } else {
+                        // Mid-track hot-swap: align directly against the last ~200 ms
+                        // of live Soloist audio so the handoff is sample-accurate.
+                        let (recent, out_rate) = {
+                            let chain = self.chain.lock().unwrap_or_else(|p| p.into_inner());
+                            let len = chain.recent_len;
+                            let mut buf = Vec::with_capacity(len);
+                            let start = (chain.recent_write + RECENT_SOLOIST_CAPACITY - len)
+                                % RECENT_SOLOIST_CAPACITY;
+                            for i in 0..len {
+                                buf.push(chain.recent_orig[(start + i) % RECENT_SOLOIST_CAPACITY]);
+                            }
+                            (buf, chain.output_rate.max(1))
+                        };
+                        let want_in_out_rate = (out_rate as usize) / 5; // 200 ms
+                        if recent.len() >= want_in_out_rate {
+                            let tail = &recent[recent.len() - want_in_out_rate..];
+                            let target_len = (librespot_playback::SAMPLE_RATE as usize) / 5;
+                            let orig_44k: Vec<f32> = if out_rate == librespot_playback::SAMPLE_RATE
+                            {
+                                tail.to_vec()
+                            } else {
+                                let ratio = f64::from(out_rate)
+                                    / f64::from(librespot_playback::SAMPLE_RATE);
+                                (0..target_len)
+                                    .map(|i| {
+                                        let src = i as f64 * ratio;
+                                        let idx = (src as usize).min(tail.len() - 1);
+                                        let next = (idx + 1).min(tail.len() - 1);
+                                        let frac = (src - idx as f64) as f32;
+                                        tail[idx] + (tail[next] - tail[idx]) * frac
+                                    })
+                                    .collect()
+                            };
+                            let energy: f64 = orig_44k
+                                .iter()
+                                .map(|&s| f64::from(s) * f64::from(s))
+                                .sum();
+                            if (energy / orig_44k.len() as f64).sqrt() > 0.015
+                                && let Some((aligned_frame, r, gain)) =
+                                    crate::unblur::align_waveform_i16(
+                                        &orig_44k,
+                                        &pcm,
+                                        pos as usize,
+                                    )
+                            {
+                                pos = aligned_frame as f64;
+                                scale = gain.clamp(0.25, 1.5);
+                                log::info!(
+                                    "unblur(soloist): waveform-aligned {} to {} ms (r={r:.3}, scale={scale:.3})",
+                                    fresh_snap.uri.as_deref().unwrap_or(""),
+                                    (aligned_frame as f64 * 1000.0
+                                        / f64::from(librespot_playback::SAMPLE_RATE))
+                                        as u32
+                                );
+                            }
                         }
-                    });
-                self.swap(|chain| std::mem::swap(&mut chain.unblur, &mut replacement));
+                    }
+
+                    log::info!(
+                        "unblur(soloist): substituting {} at {} ms (offset {} frames, scale {:.3})",
+                        fresh_snap.uri.as_deref().unwrap_or(""),
+                        (pos * 1000.0 / f64::from(librespot_playback::SAMPLE_RATE)) as u32,
+                        offset_frames,
+                        scale
+                    );
+                    SoloistUnblur {
+                        pcm,
+                        pos,
+                        scale,
+                        offset_frames,
+                        fade_in,
+                    }
+                });
+                let mut mute_log: Option<(u64, u64, u64)> = None;
+                self.swap(|chain| {
+                    let was_unblurred = chain.unblur.is_some();
+                    let now_unblurred = replacement.is_some();
+                    std::mem::swap(&mut chain.unblur, &mut replacement);
+                    if now_unblurred {
+                        chain.unblur_mute_frames = 0;
+                        chain.unblur_orig_fade_in = usize::MAX;
+                        chain.unblur_tail_frames = 0;
+                    } else if was_unblurred && track_switched {
+                        // Soloist's driver takes ~94-100 ms to flush the previous track
+                        // plus ~1 PipeWire quantum (~11 ms) before the new track enters
+                        // `chain.samples`, which then adds `queue_ms` (~60 ms).
+                        const SOLOIST_FLUSH_MS: u64 = 115;
+                        let rate = u64::from(chain.output_rate.max(1));
+                        let queue_ms = (chain.samples.len() / 2) as u64 * 1000 / rate;
+                        let elapsed_ms = fresh_snap
+                            .track_changed_at
+                            .map_or(0, |at| at.elapsed().as_millis() as u64);
+                        let remaining_ms =
+                            (SOLOIST_FLUSH_MS + queue_ms).saturating_sub(elapsed_ms).min(300);
+                        let mute_frames = (remaining_ms * rate / 1000) as usize;
+                        if mute_frames > 0 {
+                            chain.unblur_mute_frames = mute_frames;
+                            chain.unblur_orig_fade_in = 0;
+                            chain.unblur_tail_frames = (chain.output_rate as usize / 200).max(1);
+                            mute_log = Some((remaining_ms, elapsed_ms, queue_ms));
+                        }
+                    }
+                });
                 drop(replacement);
+                if let Some((remaining_ms, elapsed_ms, queue_ms)) = mute_log {
+                    log::info!(
+                        "unblur(soloist): muting stale track tail for {remaining_ms} ms (elapsed {elapsed_ms} ms, queue {queue_ms} ms)"
+                    );
+                }
             } else {
+                let base_pos = f64::from(snap.position_ms)
+                    * f64::from(librespot_playback::SAMPLE_RATE)
+                    / 1000.0;
                 self.swap(|chain| {
                     if let Some(unblur) = &mut chain.unblur {
                         unblur.pos = (base_pos + unblur.offset_frames as f64).max(0.0);
