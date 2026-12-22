@@ -368,6 +368,9 @@ impl Bridge {
         if message["is_active"] == false {
             self.state.playing.store(false, Ordering::Release);
         }
+        if let Some(unblur) = &self.config.unblur {
+            unblur.handle_soloist_message(message, self.delay_ms());
+        }
     }
 }
 
@@ -1174,11 +1177,20 @@ mod pipewire {
         }
     }
 
+    struct SoloistUnblur {
+        pcm: Arc<Vec<i16>>,
+        pos: f64,
+        scale: f64,
+        offset_frames: i64,
+        fade_in: usize,
+    }
+
     /// Everything the output's callback works on. It owns this for as long
     /// as it holds the lock, and only ever tries for it. Allocating is done
     /// beforehand, here in `new`, for the sizes `pull` and `block` work in.
     struct Chain {
         eq: crate::eq::Processor,
+        unblur: Option<SoloistUnblur>,
         input_rate: u32,
         output_rate: u32,
         input_resampler: Option<crate::resample::Resampler>,
@@ -1235,6 +1247,7 @@ mod pipewire {
             let room = |from: u32, to: u32| (CHUNK * to as usize).div_ceil(from as usize) + 64;
             Self {
                 eq,
+                unblur: None,
                 input_rate,
                 output_rate,
                 input_resampler: resampler(input_rate, output_rate),
@@ -1497,6 +1510,38 @@ mod pipewire {
                     let frame = self.next_frame();
                     self.block[at..at + 2].copy_from_slice(&frame);
                 }
+                if let Some(unblur) = &mut self.unblur {
+                    let step = f64::from(librespot_playback::SAMPLE_RATE)
+                        / f64::from(self.output_rate.max(1));
+                    let fade_total = (self.output_rate as usize / 40).max(1);
+                    let total_frames = unblur.pcm.len() / 2;
+                    let scale = unblur.scale / 32768.0;
+                    for at in (0..count).step_by(2) {
+                        let idx = unblur.pos as usize;
+                        let mut repl = [0.0f64; 2];
+                        if idx < total_frames {
+                            let frac = unblur.pos - idx as f64;
+                            let next = (idx + 1).min(total_frames - 1);
+                            for ch in 0..2 {
+                                let a = f64::from(unblur.pcm[idx * 2 + ch]) * scale;
+                                let b = f64::from(unblur.pcm[next * 2 + ch]) * scale;
+                                repl[ch] = a + (b - a) * frac;
+                            }
+                        }
+                        if unblur.fade_in < fade_total {
+                            let t = unblur.fade_in as f64 / fade_total as f64;
+                            for ch in 0..2 {
+                                self.block[at + ch] =
+                                    self.block[at + ch] * (1.0 - t) + repl[ch] * t;
+                            }
+                            unblur.fade_in += 1;
+                        } else {
+                            self.block[at] = repl[0];
+                            self.block[at + 1] = repl[1];
+                        }
+                        unblur.pos += step;
+                    }
+                }
             }
             let samples = &mut self.block[..count];
             self.eq.apply(samples);
@@ -1548,6 +1593,9 @@ mod pipewire {
         stats: Stats,
         tap: Arc<crate::vis::AudioTap>,
         shared_eq: crate::eq::SharedEq,
+        unblur: Option<Arc<crate::unblur::UnblurStore>>,
+        /// The main loop's: last observed `(uri, seek_seq, store_gen)` for unblur.
+        unblur_seen: Mutex<(Option<String>, u64, u64)>,
         /// The main loop's: what the chain was last built from.
         settings: Mutex<(u32, u32, crate::eq::EqSettings)>,
     }
@@ -1565,8 +1613,14 @@ mod pipewire {
                 stats: Stats::default(),
                 tap,
                 shared_eq: eq,
+                unblur: None,
+                unblur_seen: Mutex::new((None, 0, 0)),
                 settings: Mutex::new((rate, rate, settings)),
             }
+        }
+        fn with_unblur(mut self, unblur: Option<Arc<crate::unblur::UnblurStore>>) -> Self {
+            self.unblur = unblur;
+            self
         }
         fn eq_settings(eq: &crate::eq::SharedEq) -> crate::eq::EqSettings {
             eq.lock()
@@ -1588,7 +1642,10 @@ mod pipewire {
             self.input_rate.store(input, Ordering::Relaxed);
             let eq = crate::eq::Processor::prepared(self.shared_eq.clone(), output);
             let mut fresh = Chain::new(eq, self.tap.clone(), input, output);
-            self.swap(|chain| std::mem::swap(chain, &mut fresh));
+            self.swap(|chain| {
+                std::mem::swap(&mut fresh.unblur, &mut chain.unblur);
+                std::mem::swap(chain, &mut fresh);
+            });
             drop(fresh);
             self.clear();
         }
@@ -1603,6 +1660,55 @@ mod pipewire {
             settings.2 = wanted;
             let mut eq = crate::eq::Processor::prepared(self.shared_eq.clone(), settings.1);
             self.swap(|chain| std::mem::swap(&mut chain.eq, &mut eq));
+        }
+        /// Loads or repositions unblurred PCM off the realtime thread when the
+        /// track, seek position, or unblur cache generation changed.
+        fn refresh_unblur(&self) {
+            let Some(store) = &self.unblur else {
+                return;
+            };
+            let snap = store.soloist_snapshot();
+            let mut seen = self.unblur_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if seen.0 == snap.uri && seen.1 == snap.seek_seq && seen.2 == snap.store_gen {
+                return;
+            }
+            let reload = seen.0 != snap.uri || seen.2 != snap.store_gen;
+            *seen = (snap.uri.clone(), snap.seek_seq, snap.store_gen);
+            drop(seen);
+
+            let base_pos =
+                f64::from(snap.position_ms) * f64::from(librespot_playback::SAMPLE_RATE) / 1000.0;
+            if reload {
+                let mut replacement = snap
+                    .uri
+                    .as_deref()
+                    .and_then(|uri| store.load_pcm(uri))
+                    .map(|(pcm, scale, offset_frames)| {
+                        let pos = (base_pos + offset_frames as f64).max(0.0);
+                        log::info!(
+                            "unblur(soloist): substituting {} at {} ms (offset {} frames, scale {:.3})",
+                            snap.uri.as_deref().unwrap_or(""),
+                            snap.position_ms,
+                            offset_frames,
+                            scale
+                        );
+                        SoloistUnblur {
+                            pcm,
+                            pos,
+                            scale,
+                            offset_frames,
+                            fade_in: 0,
+                        }
+                    });
+                self.swap(|chain| std::mem::swap(&mut chain.unblur, &mut replacement));
+                drop(replacement);
+            } else {
+                self.swap(|chain| {
+                    if let Some(unblur) = &mut chain.unblur {
+                        unblur.pos = (base_pos + unblur.offset_frames as f64).max(0.0);
+                    }
+                });
+            }
         }
         /// Forgets queued audio, and at once what the tap shows.
         fn clear(&self) {
@@ -1705,7 +1811,7 @@ mod pipewire {
             })
             .register();
         let graph = Rc::new(RefCell::new(Graph::default()));
-        let audio = Arc::new(Audio::new(config.eq, config.tap));
+        let audio = Arc::new(Audio::new(config.eq, config.tap).with_unblur(config.unblur));
         // The input's node id, once it has one: the timer keeps this.
         let input_id = Rc::new(Cell::new(pw::constants::ID_ANY));
         // The realtime callback can't see the graph, so what it needs of it
@@ -2030,6 +2136,7 @@ mod pipewire {
             // Linking does not require playback. Show EQ and visualizers as
             // soon as the owned child is routed, including while paused.
             timer_audio.refresh_eq();
+            timer_audio.refresh_unblur();
             let input_node = active_input.node_id();
             timer_input.set(input_node);
             let child = state.child.load(Ordering::Acquire);

@@ -1227,6 +1227,10 @@ pub enum Action {
         label: String,
     },
     ToggleSaved(String),
+    /// Fetch (or re-fetch) an unblurred copy of a track via community registries.
+    UnblurTrack(crate::unblur::UnblurRequest),
+    /// Remove a track from the unblur cache and revert to Spotify's audio stream.
+    RemoveUnblur(String),
     /// Queue several songs in order and show one notification.
     QueueMany {
         songs: Vec<(String, String)>,

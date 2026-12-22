@@ -161,6 +161,11 @@ impl AppDirs {
         self.state.join("history.json")
     }
 
+    /// Which tracks the listener chose to unblur and where their clean audio came from.
+    pub fn unblur_file(&self) -> PathBuf {
+        self.state.join("unblur.json")
+    }
+
     pub fn shared_web_token_file(&self) -> PathBuf {
         self.state.join("shared_web_api_token.json")
     }
@@ -198,6 +203,11 @@ impl AppDirs {
 
     pub fn audio_cache_dir(&self) -> PathBuf {
         self.cache.join("audio")
+    }
+
+    /// Decoded unblurred audio files fetched via `yt-dlp`, keyed by Spotify track id.
+    pub fn unblur_cache_dir(&self) -> PathBuf {
+        self.cache.join("unblur")
     }
 
     pub fn art_cache_dir(&self) -> PathBuf {

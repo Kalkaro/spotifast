@@ -522,10 +522,18 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             app.actions.push(Action::SettingsChanged);
         }
     }
+    let unblur_status = if now.is_episode {
+        crate::unblur::UnblurStatus::None
+    } else {
+        app.unblur.status(&now.uri)
+    };
+    let show_unblur = !matches!(unblur_status, crate::unblur::UnblurStatus::None);
+    let unblur_reserve = if show_unblur { 21.0 } else { 0.0 };
     let heart_width = if now.is_episode { 0.0 } else { 42.0 };
     let text_left = cover_rect.right() + 12.0;
     let text_width = (region.right() - text_left - heart_width).max(40.0);
-    let (title_h, subtitle_h, displayed_text_width) = {
+    let title_max_width = (text_width - unblur_reserve).max(40.0);
+    let (title_h, subtitle_h, title_display_w, displayed_text_width) = {
         let title =
             ui.painter()
                 .layout_no_wrap(now.title.clone(), theme::medium(14.0), palette.text);
@@ -534,10 +542,13 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             theme::regular(12.0),
             palette.secondary,
         );
+        let title_display_w = title.size().x.min(title_max_width);
+        let title_row_w = title_display_w + unblur_reserve;
         (
             title.size().y,
             subtitle.size().y,
-            title.size().x.max(subtitle.size().x).min(text_width),
+            title_display_w,
+            title_row_w.max(subtitle.size().x).min(text_width),
         )
     };
     let info_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
@@ -552,7 +563,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     );
     text_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
     text_ui.spacing_mut().item_spacing.y = 2.0;
-    let title_rect = Rect::from_min_size(info_rect.min, vec2(text_width, title_h));
+    let title_rect = Rect::from_min_size(info_rect.min, vec2(title_max_width, title_h));
     let title_animating = super::flip_text::show_flip_line(
         &flip_painter,
         ui.ctx(),
@@ -569,6 +580,17 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         text_ui
             .allocate_rect(title_rect, drag_sense)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else if show_unblur {
+        text_ui
+            .allocate_ui_with_layout(
+                vec2(title_max_width, title_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    theme::link(ui, &now.title, theme::medium(14.0), palette.text)
+                        .interact(drag_sense)
+                },
+            )
+            .inner
     } else {
         theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
             .interact(drag_sense)
@@ -649,6 +671,35 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                 source_playlist: None,
             },
         );
+    }
+
+    if show_unblur {
+        let badge_rect = Rect::from_min_size(
+            pos2(text_left + title_display_w + 6.0, title_rect.center().y - 7.5),
+            Vec2::splat(15.0),
+        );
+        let (fetching, tooltip) = match &unblur_status {
+            crate::unblur::UnblurStatus::Fetching => {
+                (true, "Fetching unblurred audio…".to_string())
+            }
+            crate::unblur::UnblurStatus::Ready { cached, .. } => {
+                if *cached {
+                    (false, "Unblurred".to_string())
+                } else {
+                    (true, "Fetching unblurred audio…".to_string())
+                }
+            }
+            crate::unblur::UnblurStatus::None => (false, String::new()),
+        };
+        super::widgets::paint_unblur_badge(ui.painter(), badge_rect, &palette, fetching);
+        let badge_response = ui
+            .interact(
+                badge_rect,
+                egui::Id::unique("now-playing-unblur-badge"),
+                Sense::click(),
+            )
+            .on_hover_text(tooltip);
+        responses.push(badge_response);
     }
 
     // The playing thing answers the same right-click menu as a table row,

@@ -1527,6 +1527,43 @@ fn item_menu_at(
         }
     }
     menu_separator(ui, &palette);
+    if let PlayableItem::Track(track) = item
+        && !track.is_local
+        && uri.starts_with("spotify:track:")
+    {
+        let artists = track.artist_names();
+        match app.unblur.status(&uri) {
+            crate::unblur::UnblurStatus::None => {
+                if menu_item(ui, &palette, Some(Icon::AudioLines), "Unblur") {
+                    app.actions.push(Action::UnblurTrack(
+                        crate::unblur::UnblurRequest {
+                            uri: uri.clone(),
+                            title: track.name.clone(),
+                            artists,
+                            duration_ms: track.duration_ms,
+                            custom_url: None,
+                            skip_previous: false,
+                        },
+                    ));
+                }
+            }
+            crate::unblur::UnblurStatus::Fetching => {
+                let _ = menu_item_enabled(
+                    ui,
+                    &palette,
+                    Some(Icon::AudioLines),
+                    "Unblurring…",
+                    false,
+                );
+            }
+            crate::unblur::UnblurStatus::Ready { .. } => {
+                if menu_item(ui, &palette, Some(Icon::Check), "Unblurred") {
+                    app.actions.push(Action::RemoveUnblur(uri.clone()));
+                }
+            }
+        }
+        menu_separator(ui, &palette);
+    }
     if menu_item(
         ui,
         &palette,
@@ -2379,6 +2416,15 @@ pub(crate) fn title_cell(
                 if track.explicit {
                     explicit_badge(&mut line, &palette);
                 }
+                match app.unblur.status(&track.uri) {
+                    crate::unblur::UnblurStatus::Ready { .. } => {
+                        unblur_badge(&mut line, &palette, false);
+                    }
+                    crate::unblur::UnblurStatus::Fetching => {
+                        unblur_badge(&mut line, &palette, true);
+                    }
+                    crate::unblur::UnblurStatus::None => {}
+                }
                 line.text(
                     "•",
                     theme::regular(12.0),
@@ -2449,6 +2495,15 @@ pub(crate) fn title_cell(
             PlayableItem::Track(track) => {
                 if track.explicit {
                     explicit_badge(&mut line, &palette);
+                }
+                match app.unblur.status(&track.uri) {
+                    crate::unblur::UnblurStatus::Ready { .. } => {
+                        unblur_badge(&mut line, &palette, false);
+                    }
+                    crate::unblur::UnblurStatus::Fetching => {
+                        unblur_badge(&mut line, &palette, true);
+                    }
+                    crate::unblur::UnblurStatus::None => {}
                 }
                 artist_links(
                     &mut line,
@@ -2974,6 +3029,32 @@ pub(crate) fn explicit_badge(line: &mut Line<'_>, palette: &Palette) {
         theme::bold(9.5),
         palette.window,
     );
+}
+
+pub(crate) fn paint_unblur_badge(
+    painter: &egui::Painter,
+    rect: Rect,
+    palette: &Palette,
+    fetching: bool,
+) {
+    let (fill, fg) = if fetching {
+        (palette.secondary.gamma_multiply(0.45), palette.window)
+    } else {
+        (palette.accent, palette.on_accent)
+    };
+    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "U",
+        theme::bold(9.5),
+        fg,
+    );
+}
+
+pub(crate) fn unblur_badge(line: &mut Line<'_>, palette: &Palette, fetching: bool) {
+    let rect = line.square(15.0);
+    paint_unblur_badge(line.ui().painter(), rect, palette, fetching);
 }
 
 /// Lays out text limited to `max_rows` lines, ending with an ellipsis.

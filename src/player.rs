@@ -66,9 +66,16 @@ pub struct EngineConfig {
     pub proxy: crate::settings::ProxyConfig,
     /// The folder a playlist's `spotify:local:` songs play from.
     pub local_files: Option<PathBuf>,
+    /// Optional cache/store for substituting censored tracks with `yt-dlp` audio.
+    pub unblur: Option<Arc<crate::unblur::UnblurStore>>,
 }
 
 impl EngineConfig {
+    /// Attaches the shared unblur store used by [`crate::unblur::UnblurSink`].
+    pub fn with_unblur(mut self, unblur: Arc<crate::unblur::UnblurStore>) -> Self {
+        self.unblur = Some(unblur);
+        self
+    }
     /// A stable Connect device id derived from the name, so Spotify keeps
     /// recognising this computer across restarts.
     pub fn device_id(&self) -> String {
@@ -757,6 +764,7 @@ impl Engine {
             Arc::clone(notify),
             Arc::clone(&audio),
             Arc::clone(&watch),
+            config.unblur.clone(),
         ));
         Ok(KeptPlayer {
             player,
@@ -1192,6 +1200,7 @@ fn sink_builder(
     let buffer_ms = config.buffer_ms;
     let tap = Arc::clone(&config.tap);
     let eq = Arc::clone(&config.eq);
+    let unblur = config.unblur.clone();
     let notify_device = Arc::clone(&notify);
     let report: ErrorHook = Arc::new(move |message: String| {
         let snapshot = {
@@ -1217,7 +1226,7 @@ fn sink_builder(
                 RodioSink::new(device, report, volume, buffer_ms, Arc::clone(&audio))
                     .on_device(saved),
             );
-            Box::new(Tapped::new(
+            let tapped: Box<dyn Sink> = Box::new(Tapped::new(
                 sink,
                 audio,
                 tap,
@@ -1225,7 +1234,11 @@ fn sink_builder(
                 false,
                 eq,
                 normalisation,
-            )) as Box<dyn Sink>
+            ));
+            match unblur {
+                Some(store) => Box::new(crate::unblur::UnblurSink::new(tapped, store)),
+                None => tapped,
+            }
         }),
         Box::new(NoOpVolume),
     )
@@ -1263,6 +1276,7 @@ async fn run_events(
     notify: Notify,
     audio: Arc<AudioControl>,
     watch: Arc<Mutex<Watch>>,
+    unblur: Option<Arc<crate::unblur::UnblurStore>>,
 ) {
     let mut play_request_id = None;
     loop {
@@ -1314,6 +1328,9 @@ async fn run_events(
             continue;
         }
         audio.handle_player_event(&event);
+        if let Some(store) = &unblur {
+            store.handle_player_event(&event);
+        }
         let (snapshot, stalled) = {
             let mut current = lock(&state);
             let seen =
@@ -2548,6 +2565,7 @@ mod tests {
             audio_cache_limit: None,
             proxy: crate::settings::ProxyConfig::Off,
             local_files: None,
+            unblur: None,
         };
         let id = config.device_id();
         assert_eq!(id.len(), 40);
@@ -2929,6 +2947,7 @@ mod tests {
             notify,
             AudioControl::new(200),
             Arc::clone(&watch),
+            None,
         ));
         let send = |event| sender.send(event).unwrap();
         send(PlayerEvent::PlayRequestIdChanged { play_request_id: 1 });

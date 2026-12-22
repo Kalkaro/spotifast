@@ -1040,6 +1040,8 @@ pub struct App {
     held_update: Option<HeldUpdate>,
     /// Winamp window state and active skin.
     pub winamp: crate::winamp::WinampState,
+    /// Shared store of tracks unblurred via `yt-dlp` and their cached audio.
+    pub unblur: std::sync::Arc<crate::unblur::UnblurStore>,
     /// The spectrum behind the player bar, when that is chosen.
     pub player_bar_analyser: crate::vis::WideAnalyser,
     /// The window's pixels per point when it last drew, so artwork chosen
@@ -1258,6 +1260,8 @@ impl App {
         let plays = crate::history::History::load(&dirs.history_file());
         let tap = crate::vis::AudioTap::new();
         let eq = crate::eq::shared();
+        let unblur =
+            crate::unblur::UnblurStore::load(dirs.unblur_file(), dirs.unblur_cache_dir());
         if let Ok(mut shared) = eq.lock() {
             *shared = eq_settings(&settings);
         }
@@ -1272,7 +1276,8 @@ impl App {
             applied_proxy.clone(),
             std::sync::Arc::clone(&tap),
             std::sync::Arc::clone(&eq),
-        );
+        )
+        .with_unblur(std::sync::Arc::clone(&unblur));
         let backend = Backend::spawn(
             dirs.clone(),
             engine_config,
@@ -1684,6 +1689,7 @@ impl App {
             update_receipt: None,
             held_update: None,
             winamp: crate::winamp::WinampState::new(session.winamp_pos, tap, eq),
+            unblur,
             player_bar_analyser: crate::vis::WideAnalyser::default(),
             pixels_per_point: 1.0,
         };
@@ -1691,6 +1697,10 @@ impl App {
         if let Some(folder) = app.settings.local_files_folder() {
             app.backend.send(Command::ScanLocalFiles(folder));
         }
+        app.backend
+            .send(Command::UnblurWarmRegistry(std::sync::Arc::clone(
+                &app.unblur,
+            )));
         // What was played here is on disk and needs nothing from the
         // network, so the tab has rows before Spotify has answered.
         app.rebuild_recents();
@@ -3189,6 +3199,25 @@ impl App {
                         self.local_files = Some((folder, uris));
                     }
                 }
+                Event::UnblurFinished(outcome) => match outcome.result {
+                    Ok(source) => {
+                        if outcome.title.is_empty() {
+                            self.toast(format!("Unblurred ({source})"));
+                        } else {
+                            self.toast(format!("Unblurred “{}” ({source})", outcome.title));
+                        }
+                    }
+                    Err(error) => {
+                        if outcome.title.is_empty() {
+                            self.toast_error(format!("Unblur failed: {error}"));
+                        } else {
+                            self.toast_error(format!(
+                                "Unblur “{}” failed: {error}",
+                                outcome.title
+                            ));
+                        }
+                    }
+                },
                 Event::PlaylistCoverChosen {
                     id,
                     request,
@@ -4269,6 +4298,15 @@ impl App {
             track_changed,
             state.track.as_ref().map(|track| track.uri.as_str()),
         );
+        if track_changed
+            && let Some(track) = &state.track
+            && !track.is_episode
+        {
+            let artists = crate::api::models::join_names(
+                track.artists.iter().map(|artist| artist.name.as_str()),
+            );
+            self.maybe_auto_unblur(&track.uri, &track.title, &artists, track.duration_ms);
+        }
         let held_volume = self.held_local_volume(state.volume);
         if held_volume.is_none() && state.volume != self.settings.volume {
             self.settings.volume = state.volume;
@@ -9053,6 +9091,23 @@ impl App {
                             state,
                             received_at: Instant::now(),
                         });
+                        if let Some(remote) = &self.remote
+                            && let Some(crate::api::models::PlayableItem::Track(track)) =
+                                &remote.state.item
+                        {
+                            let uri = track.uri.clone();
+                            let title = track.name.clone();
+                            let artists = track.artist_names();
+                            let duration_ms = track.duration_ms;
+                            let progress_ms = remote.state.progress_ms.unwrap_or(0);
+                            let playing = remote.state.is_playing;
+                            if self.targets_own_soloist() {
+                                self.unblur.update_remote_playback(&uri, progress_ms, playing);
+                            }
+                            if previous_uri.as_deref() != Some(uri.as_str()) {
+                                self.maybe_auto_unblur(&uri, &title, &artists, duration_ms);
+                            }
+                        }
                         if let (Some(previous), Some(current)) = (
                             previous_shuffle,
                             self.remote
@@ -14389,6 +14444,27 @@ impl App {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
+            Action::UnblurTrack(request) => {
+                self.unblur.re_enable(&request.uri);
+                if !self.unblur.begin_fetch(&request.uri) {
+                    self.toast("Already fetching unblurred audio…");
+                } else {
+                    self.toast(if request.skip_previous {
+                        format!("Trying next unblur match for “{}”…", request.title)
+                    } else {
+                        format!("Unblurring “{}”…", request.title)
+                    });
+                    self.backend.send(Command::UnblurFetch {
+                        store: std::sync::Arc::clone(&self.unblur),
+                        request,
+                    });
+                }
+            }
+            Action::RemoveUnblur(uri) => {
+                if self.unblur.remove(&uri) {
+                    self.toast("Removed unblurred audio");
+                }
+            }
             Action::Search(query) => {
                 // Enter submits what was typed; a recent search or a link
                 // starts afresh.
@@ -14852,7 +14928,8 @@ impl App {
                     self.applied_proxy.clone(),
                     std::sync::Arc::clone(&self.winamp.tap),
                     std::sync::Arc::clone(&self.winamp.eq),
-                );
+                )
+                .with_unblur(std::sync::Arc::clone(&self.unblur));
                 self.backend.send(Command::RestartEngine(config));
                 if self.local_ready {
                     self.toast(gettext(self.locale, "Restarting local playback"));
@@ -15329,6 +15406,19 @@ impl App {
             description: (!cleared && description != original_description).then_some(description),
             public: public
                 .filter(|public| original.is_none_or(|playlist| playlist.public != Some(*public))),
+        }
+    }
+
+    fn maybe_auto_unblur(&mut self, uri: &str, title: &str, artists: &str, duration_ms: u32) {
+        if let Some(request) = self
+            .unblur
+            .auto_unblur_request(uri, title, artists, duration_ms)
+            && self.unblur.begin_fetch(&request.uri)
+        {
+            self.backend.send(Command::UnblurFetch {
+                store: std::sync::Arc::clone(&self.unblur),
+                request,
+            });
         }
     }
 
@@ -16604,6 +16694,7 @@ pub fn engine_config(
         audio_cache_limit: Some(settings.audio_cache_mb.max(64) * 1024 * 1024),
         proxy,
         local_files: settings.local_files_folder(),
+        unblur: None,
     }
 }
 

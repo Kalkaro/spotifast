@@ -814,6 +814,13 @@ pub enum Command {
     /// Find the songs in the local files folder, off the UI thread, as the
     /// player does when it starts.
     ScanLocalFiles(std::path::PathBuf),
+    /// Fetch (or re-fetch) an unblurred copy of one track via community registries.
+    UnblurFetch {
+        store: Arc<crate::unblur::UnblurStore>,
+        request: crate::unblur::UnblurRequest,
+    },
+    /// Warm up / refresh the community unblur registry cache on startup.
+    UnblurWarmRegistry(Arc<crate::unblur::UnblurStore>),
     /// Start (or restart) the Web API sign-in in the browser.
     SignIn {
         request: u64,
@@ -1067,6 +1074,8 @@ pub enum Event {
         folder: std::path::PathBuf,
         uris: Arc<std::collections::HashMap<String, std::path::PathBuf>>,
     },
+    /// A background `yt-dlp` unblur fetch finished.
+    UnblurFinished(crate::unblur::UnblurOutcome),
     ProxyRestored {
         config: ProxyConfig,
         password: Option<crate::credentials::ProxyPassword>,
@@ -2491,6 +2500,31 @@ impl Worker {
                             uris: Arc::new(uris),
                         });
                         waker.wake();
+                    });
+                }
+                Command::UnblurFetch { store, request } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let uri = request.uri.clone();
+                    let title = request.title.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            tokio::task::spawn_blocking(move || store.fetch_blocking(request))
+                                .await
+                                .unwrap_or_else(|err| crate::unblur::UnblurOutcome {
+                                    uri,
+                                    title,
+                                    result: Err(format!("Unblur task failed: {err}")),
+                                });
+                        let _ = events.send(Event::UnblurFinished(outcome));
+                        waker.wake();
+                    });
+                }
+                Command::UnblurWarmRegistry(store) => {
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::task::spawn_blocking(move || store.ensure_registry_loaded())
+                                .await;
                     });
                 }
                 Command::ChoosePlaylistCover {
