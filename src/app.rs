@@ -508,6 +508,15 @@ pub struct App {
     #[cfg(target_os = "macos")]
     dock_icon_shown: Option<bool>,
     pub window_hidden: bool,
+    /// Consecutive logic passes without a UI draw (occluded/minimized/off-screen).
+    logic_without_ui: u32,
+    /// Whether the window was visible, painting, and focused on the previous pass.
+    was_visible_and_focused: bool,
+    /// Last track URI observed by background logic, used to suppress cover/title
+    /// animations when a track changes off-screen.
+    last_observed_track_uri: Option<String>,
+    /// Track URI that began while off-screen/unfocused and must snap instantly.
+    suppress_track_transition_uri: Option<String>,
     /// The window should close but the process should stay in the tray.
     pub hide_intent: bool,
     /// The outer loop should recreate the hidden window.
@@ -1387,6 +1396,10 @@ impl App {
             #[cfg(target_os = "macos")]
             dock_icon_shown: None,
             window_hidden: false,
+            logic_without_ui: 0,
+            was_visible_and_focused: false,
+            last_observed_track_uri: None,
+            suppress_track_transition_uri: None,
             hide_intent: false,
             wants_show: false,
             switch_intent: false,
@@ -15702,6 +15715,7 @@ impl App {
 impl App {
     /// Runs background work with or without a main window.
     pub fn background_frame(&mut self, ctx: &egui::Context) {
+        self.logic_without_ui = self.logic_without_ui.saturating_add(1);
         if self.autoscroll.cancel_if_unfocused(ctx) {
             self.scrolling.stop();
         }
@@ -15728,6 +15742,7 @@ impl App {
             self.sync_milkdrop_pane(ctx);
         }
         self.apply_actions(ctx);
+        self.sync_track_transition_visibility(ctx);
         self.sync_media_controls(ctx);
         self.sync_window_title(ctx);
         self.remember_geometry(ctx);
@@ -16182,6 +16197,34 @@ impl App {
         }
     }
 
+    /// Suppresses cover paint and flip-text animations when a track switches
+    /// while the window is off-screen, occluded, hidden, minimized, or unfocused
+    /// so returning to the window snaps immediately instead of replaying stale
+    /// transitions on redraw.
+    fn sync_track_transition_visibility(&mut self, ctx: &egui::Context) {
+        let current_uri = self
+            .now_playing()
+            .or_else(|| self.last_now_playing.clone())
+            .map(|now| now.uri);
+        let visible_and_focused = !self.window_hidden
+            && !ctx.input(|input| input.viewport().minimized.unwrap_or(false))
+            && ctx.input(|input| input.viewport().focused.unwrap_or(input.focused))
+            && self.logic_without_ui <= 1;
+        if current_uri != self.last_observed_track_uri {
+            self.suppress_track_transition_uri =
+                if visible_and_focused && self.was_visible_and_focused {
+                    None
+                } else {
+                    current_uri.clone()
+                };
+            self.last_observed_track_uri = current_uri.clone();
+        }
+        self.was_visible_and_focused = visible_and_focused;
+        let suppressed = self.suppress_track_transition_uri.is_some()
+            && self.suppress_track_transition_uri == current_uri;
+        crate::ui::flip_text::set_track_transition_suppressed(ctx, suppressed);
+    }
+
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         // The native close can take another frame. Settings already describe
         // the replacement window, but drawing it here would resize this one
@@ -16192,6 +16235,13 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        self.logic_without_ui = 0;
+        if !self.window_hidden
+            && !ctx.input(|input| input.viewport().minimized.unwrap_or(false))
+            && ctx.input(|input| input.viewport().focused.unwrap_or(input.focused))
+        {
+            self.was_visible_and_focused = true;
+        }
         self.pixels_per_point = ctx.pixels_per_point();
         self.refresh_frame_now();
         self.apply_theme(ctx);

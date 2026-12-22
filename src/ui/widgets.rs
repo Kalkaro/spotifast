@@ -285,13 +285,18 @@ pub fn playing_cover(
         .ctx()
         .data(|data| data.get_temp::<u64>(pass_id))
         .unwrap_or(0);
-    let animate = ui.ctx().input(|input| input.focused)
+    let suppressed = super::flip_text::track_transition_suppressed(ui.ctx());
+    let animate = !suppressed
+        && ui.ctx().input(|input| input.focused)
         && !crate::motion::reduced(ui.ctx())
         && super::cover_paint::is_available();
 
     if !animate || url.is_none() {
         ui.ctx().data_mut(|data| {
             data.remove::<CoverPaintTransition>(trans_id);
+            if suppressed && shown.as_ref().is_some_and(|s| Some(s.url.as_ref()) != url) {
+                data.remove::<ShownCover>(id);
+            }
         });
     }
 
@@ -393,7 +398,11 @@ pub fn playing_cover(
         }
     }
 
-    let previous = stand_in(shown.as_ref(), url, now);
+    let previous = if suppressed {
+        None
+    } else {
+        stand_in(shown.as_ref(), url, now)
+    };
     paint_cover_with_thumbnail(
         ui,
         palette,

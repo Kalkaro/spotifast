@@ -20,6 +20,21 @@ pub const LINE_DURATION: f64 = 0.52;
 pub const SUBTITLE_STAGGER: f64 = 0.07;
 
 const CONTINUOUS_HOLD_SECONDS: f64 = 2.0;
+const TRACK_TRANSITION_SUPPRESSED_ID: &str = "track-transition-suppressed";
+
+/// Marks whether track-switch animations (cover paint + flip text) should be
+/// skipped for the current track because the switch happened off-screen or
+/// while the window was unfocused/hidden.
+pub fn set_track_transition_suppressed(ctx: &egui::Context, suppressed: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TRACK_TRANSITION_SUPPRESSED_ID), suppressed));
+}
+
+pub fn track_transition_suppressed(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(egui::Id::unique(TRACK_TRANSITION_SUPPRESSED_ID))
+            .unwrap_or(false)
+    })
+}
 
 const VERT_SRC: &str = r#"
 #if NEW_SHADER_INTERFACE
@@ -306,6 +321,7 @@ pub fn poll_transition(
     let now = ctx.input(|input| input.time);
     let pass = ctx.cumulative_pass_nr();
     let animate = allow_animate
+        && !track_transition_suppressed(ctx)
         && ctx.input(|input| input.focused)
         && !crate::motion::reduced(ctx)
         && is_available();
@@ -780,5 +796,38 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(res.is_none(), "reduced motion skips the flip");
+    }
+
+    #[test]
+    fn poll_transition_skips_animation_when_track_switched_offscreen() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("flip-offscreen-test");
+
+        let step = |time: f64, suppressed: bool, text: &str| {
+            set_track_transition_suppressed(&ctx, suppressed);
+            let mut res = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    res = poll_transition(ui.ctx(), id, text, 0.0, LINE_DURATION, true);
+                },
+            );
+            out.textures_delta.clear();
+            res
+        };
+
+        assert!(step(1.0, false, "Song A").is_none());
+        // Track switched off-screen, then window became visible + focused later:
+        assert!(
+            step(120.0, true, "Song B").is_none(),
+            "off-screen switch snaps immediately without flipping on redraw"
+        );
+        // Subsequent on-screen switch animates normally from Song B -> Song C:
+        let anim = step(120.2, false, "Song C");
+        assert_eq!(anim.as_ref().map(|(s, _)| s.as_str()), Some("Song B"));
     }
 }
