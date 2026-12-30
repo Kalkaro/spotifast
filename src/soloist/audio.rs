@@ -1649,6 +1649,7 @@ mod pipewire {
         input_rate: AtomicU32,
         /// Only the owned child feeds the input, as the main loop last saw.
         owned: AtomicBool,
+        unblur_active: AtomicBool,
         stats: Stats,
         tap: Arc<crate::vis::AudioTap>,
         shared_eq: crate::eq::SharedEq,
@@ -1669,6 +1670,7 @@ mod pipewire {
                 flush: AtomicBool::new(false),
                 input_rate: AtomicU32::new(rate),
                 owned: AtomicBool::new(false),
+                unblur_active: AtomicBool::new(false),
                 stats: Stats::default(),
                 tap,
                 shared_eq: eq,
@@ -1838,6 +1840,10 @@ mod pipewire {
                     let was_unblurred = chain.unblur.is_some();
                     let now_unblurred = replacement.is_some();
                     std::mem::swap(&mut chain.unblur, &mut replacement);
+                    self.unblur_active.store(now_unblurred, Ordering::Release);
+                    if now_unblurred != was_unblurred {
+                        self.stats.restart();
+                    }
                     if now_unblurred {
                         chain.unblur_mute_frames = 0;
                         chain.unblur_orig_fade_in = usize::MAX;
@@ -1907,7 +1913,9 @@ mod pipewire {
                     .smallest_input
                     .fetch_min(frames, Ordering::Relaxed);
             }
-            if self.stats.is_hole(&samples[..stereo], rate) {
+            if !self.unblur_active.load(Ordering::Acquire)
+                && self.stats.is_hole(&samples[..stereo], rate)
+            {
                 return;
             }
             Stats::add(&self.stats.frames_in, frames);
@@ -3211,6 +3219,51 @@ mod pipewire {
             let chain = audio.chain.lock().unwrap();
             assert!(chain.primed);
             assert!(chain.samples.len() / 2 >= TARGET - quantum);
+        }
+
+        #[test]
+        fn censored_silence_during_unblur_does_not_drop_or_stall() {
+            let audio = fresh();
+            let quantum = 1024;
+            for _ in 0..6 {
+                cycle(&audio, quantum, true);
+            }
+            let _ = audio.stats.take();
+            let pcm = Arc::new(
+                (0..(44_100 * 2))
+                    .map(|i| {
+                        let frame = i / 2;
+                        (0.5 * (std::f64::consts::TAU * 440.0 * frame as f64 / 44_100.0).sin()
+                            * 32767.0) as i16
+                    })
+                    .collect::<Vec<i16>>(),
+            );
+            audio.swap(|chain| {
+                chain.unblur = Some(SoloistUnblur {
+                    pcm: Arc::clone(&pcm),
+                    pos: 0.0,
+                    scale: 1.0,
+                    offset_frames: 0,
+                    fade_in: usize::MAX,
+                });
+            });
+            audio.unblur_active.store(true, Ordering::Release);
+            audio.stats.restart();
+
+            let mut output = vec![0; quantum * 8];
+            for _ in 0..10 {
+                audio.push(&vec![0; quantum * 8]);
+                audio.render(&mut output, 100);
+                assert!(
+                    peak(&output) > 0.1,
+                    "unblurred audio must not drop to silence during censored zeros"
+                );
+            }
+            cycle(&audio, quantum, true);
+            let report = audio.stats.take();
+            assert_eq!(report.short_reads, 0);
+            assert_eq!(report.input_gaps, 0);
+            assert_eq!(report.held_frames, 0);
         }
 
         /// A chain taken by the main loop costs a block of silence, never a
